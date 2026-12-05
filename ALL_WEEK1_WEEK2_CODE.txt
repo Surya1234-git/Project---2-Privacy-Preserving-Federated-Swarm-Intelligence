@@ -1,0 +1,3717 @@
+# ==============================================================================
+# SwarmShield (Weeks 1 & 2) - Complete Source Code & Configuration Bundle
+# Project 2: Privacy-Preserving Federated Swarm Intelligence
+# Total files included: 57
+# ==============================================================================
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/__init__.py
+# ============================================================================
+"""SwarmShield: privacy-preserving federated learning over a simulated edge swarm."""
+
+__version__ = "0.2.0"
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/config.py
+# ============================================================================
+"""Single source of truth for an experiment. The aggregator owns it and ships it to nodes."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import asdict, dataclass
+
+
+@dataclass
+class ExperimentConfig:
+    mode: str = "fhe"                 # "plain" (Week-1 FedAvg baseline) | "fhe" (Week-2 CKKS)
+    rounds: int = 15
+    participation: float = 0.3        # fraction of registered nodes sampled per round
+    min_selected: int = 3
+    quorum: float = 0.6               # fraction of selected nodes needed to close a round
+    round_timeout_s: float = 90.0
+    straggler_grace_s: float = 3.0    # extra wait after quorum is reached
+    max_attempts: int = 5
+    # model / training
+    input_dim: int = 32
+    num_classes: int = 10
+    hidden: tuple[int, ...] = (64, 32)
+    local_epochs: int = 2
+    batch_size: int = 32
+    lr: float = 0.05
+    prox_mu: float = 0.0              # >0 => FedProx term
+    model_seed: int = 1234
+    selection_seed: int = 7
+    # CKKS
+    poly_modulus_degree: int = 8192
+    coeff_mod_bit_sizes: tuple[int, ...] = (60, 40, 40, 60)
+    scale_bits: int = 40
+    # orchestration
+    expected_nodes: int = 0           # start as soon as this many registered (0 = use grace)
+    min_nodes: int = 3
+    start_grace_s: float = 5.0
+
+    @property
+    def dims(self) -> list[int]:
+        return [self.input_dim, *self.hidden, self.num_classes]
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["hidden"] = list(self.hidden)
+        d["coeff_mod_bit_sizes"] = list(self.coeff_mod_bit_sizes)
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict) -> ExperimentConfig:
+        d = dict(d)
+        d["hidden"] = tuple(d.get("hidden", (64, 32)))
+        d["coeff_mod_bit_sizes"] = tuple(d.get("coeff_mod_bit_sizes", (60, 40, 40, 60)))
+        known = {f for f in cls.__dataclass_fields__}
+        return cls(**{k: v for k, v in d.items() if k in known})
+
+    @classmethod
+    def from_env(cls, prefix: str = "SWARM_") -> ExperimentConfig:
+        base = cls()
+        kw: dict = {}
+        for name in cls.__dataclass_fields__:
+            raw = os.environ.get(prefix + name.upper())
+            if raw is None or raw == "":
+                continue
+            cur = getattr(base, name)
+            if isinstance(cur, tuple):
+                kw[name] = tuple(int(p) for p in raw.split(","))
+            elif isinstance(cur, bool):
+                kw[name] = raw.lower() in ("1", "true", "yes")
+            elif isinstance(cur, int):
+                kw[name] = int(raw)
+            elif isinstance(cur, float):
+                kw[name] = float(raw)
+            else:
+                kw[name] = raw
+        return cls(**kw)
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/crypto/__init__.py
+# ============================================================================
+# (empty file / package marker)
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/crypto/ckks.py
+# ============================================================================
+"""CKKS homomorphic encryption layer (TenSEAL / Microsoft SEAL).
+
+Trust split enforced by this module:
+
+  key authority  : creates a context WITH the secret key, exports two blobs
+                     secret.ctx -> given to edge nodes only
+                     public.ctx -> given to the aggregator (public key, no secret key)
+  edge node      : encrypts its weights, decrypts the aggregated model
+  aggregator     : can add ciphertexts and multiply them by *plaintext* scalars. It cannot
+                   decrypt anything: its context has no secret key (checked on load).
+
+FedAvg needs exactly those two operations:  w_global = sum_k (n_k / N) * w_k  -> a plaintext-
+scalar multiplication (consumes 1 of the 2 available levels) plus ciphertext additions.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import tenseal as ts
+
+
+class CryptoError(ValueError):
+    pass
+
+
+def new_secret_context(poly_modulus_degree: int = 8192,
+                       coeff_mod_bit_sizes: tuple[int, ...] = (60, 40, 40, 60),
+                       scale_bits: int = 40) -> ts.Context:
+    ctx = ts.context(ts.SCHEME_TYPE.CKKS, poly_modulus_degree=poly_modulus_degree,
+                     coeff_mod_bit_sizes=list(coeff_mod_bit_sizes))
+    ctx.global_scale = 2.0 ** scale_bits
+    return ctx
+
+
+def export_secret(ctx: ts.Context) -> bytes:
+    return ctx.serialize(save_public_key=True, save_secret_key=True,
+                         save_galois_keys=False, save_relin_keys=False)
+
+
+def export_public(ctx: ts.Context) -> bytes:
+    return ctx.serialize(save_public_key=True, save_secret_key=False,
+                         save_galois_keys=False, save_relin_keys=False)
+
+
+def load_context(blob: bytes, *, require_secret: bool | None = None) -> ts.Context:
+    """Load a context. ``require_secret=False`` is what the aggregator uses: it refuses to run
+    if handed a context that contains the secret key."""
+    ctx = ts.context_from(blob)
+    has_sk = ctx.has_secret_key()
+    if require_secret is False and has_sk:
+        raise CryptoError("refusing to load a context that contains the SECRET key "
+                          "(the aggregator must only ever hold the public context)")
+    if require_secret is True and not has_sk:
+        raise CryptoError("this context has no secret key; edge nodes need secret.ctx")
+    return ctx
+
+
+def n_chunks(n_params: int, slots: int) -> int:
+    return -(-n_params // slots)
+
+
+class CKKSCodec:
+    """Edge-node side: encrypt a flat weight vector into ciphertext chunks and back."""
+
+    def __init__(self, ctx: ts.Context, n_params: int, poly_modulus_degree: int = 8192):
+        self.ctx = ctx
+        self.n_params = n_params
+        self.slots = poly_modulus_degree // 2  # CKKS packs N/2 real numbers per ciphertext
+        self.n_chunks = n_chunks(n_params, self.slots)
+
+    def encrypt(self, vec: np.ndarray) -> list[bytes]:
+        vec = np.asarray(vec, dtype=np.float64).ravel()
+        if vec.shape[0] != self.n_params:
+            raise CryptoError(f"expected {self.n_params} values, got {vec.shape[0]}")
+        out = []
+        for c in range(self.n_chunks):
+            piece = vec[c * self.slots:(c + 1) * self.slots]
+            out.append(ts.ckks_vector(self.ctx, piece.tolist()).serialize())
+        return out
+
+    def decrypt(self, chunks: list[bytes]) -> np.ndarray:
+        if len(chunks) != self.n_chunks:
+            raise CryptoError(f"expected {self.n_chunks} chunks, got {len(chunks)}")
+        parts = [np.array(ts.ckks_vector_from(self.ctx, b).decrypt(), dtype=np.float64)
+                 for b in chunks]
+        return np.concatenate(parts)[: self.n_params]
+
+
+def validate_ciphertext_chunks(pub_ctx: ts.Context, chunks: list[bytes], n_params: int,
+                               slots: int) -> None:
+    """Cheap structural validation of an upload before it is queued for aggregation."""
+    expected = n_chunks(n_params, slots)
+    if len(chunks) != expected:
+        raise CryptoError(f"expected {expected} ciphertext chunks, got {len(chunks)}")
+    for i, blob in enumerate(chunks):
+        try:
+            vec = ts.ckks_vector_from(pub_ctx, blob)
+        except Exception as exc:
+            raise CryptoError(f"chunk {i} is not a valid CKKS ciphertext: {exc}") from exc
+        want = min(slots, n_params - i * slots)
+        if vec.size() != want:
+            raise CryptoError(f"chunk {i} has size {vec.size()}, expected {want}")
+
+
+def aggregate_weighted(pub_ctx: ts.Context, uploads: list[list[bytes]],
+                       weights: list[float]) -> list[bytes]:
+    """sum_k weights[k] * Enc(w_k), computed entirely on ciphertexts.
+
+    ``weights`` are plaintext scalars (FedAvg: n_k / N). They must sum to 1 so that the result
+    is a convex combination and stays inside the CKKS value range.
+    """
+    if not uploads:
+        raise CryptoError("nothing to aggregate")
+    if len(uploads) != len(weights):
+        raise CryptoError("uploads/weights length mismatch")
+    if abs(sum(weights) - 1.0) > 1e-9:
+        raise CryptoError(f"weights must sum to 1, got {sum(weights)}")
+    n_c = len(uploads[0])
+    if any(len(u) != n_c for u in uploads):
+        raise CryptoError("uploads have different chunk counts")
+    result: list[bytes] = []
+    for c in range(n_c):
+        acc = None
+        for u, w in zip(uploads, weights, strict=True):
+            term = ts.ckks_vector_from(pub_ctx, u[c]) * float(w)
+            acc = term if acc is None else acc + term
+        result.append(acc.serialize())
+    return result
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/crypto/keygen.py
+# ============================================================================
+"""Key authority (simulation): create the CKKS keys once and split them by trust domain.
+
+    python -m swarm.crypto.keygen --public keys/public.ctx --secret keys/secret.ctx
+
+In docker-compose this runs as a one-shot ``keygen`` service writing into two *separate*
+named volumes; the aggregator mounts only the public one. Production note: a single secret
+key shared by all nodes is a simulation shortcut - see docs/SECURITY_MODEL.md (threshold /
+multi-party key generation is the real-world answer).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+
+from swarm.config import ExperimentConfig
+from swarm.crypto import ckks
+
+
+def generate(public_path: Path, secret_path: Path, cfg: ExperimentConfig | None = None) -> None:
+    cfg = cfg or ExperimentConfig.from_env()
+    ctx = ckks.new_secret_context(cfg.poly_modulus_degree, cfg.coeff_mod_bit_sizes, cfg.scale_bits)
+    public_path.parent.mkdir(parents=True, exist_ok=True)
+    secret_path.parent.mkdir(parents=True, exist_ok=True)
+    public_path.write_bytes(ckks.export_public(ctx))
+    secret_path.write_bytes(ckks.export_secret(ctx))
+    os.chmod(secret_path, 0o644 if os.environ.get("SWARM_KEYS_WORLD_READABLE") else 0o600)
+    # world-readable is needed inside docker where nodes run as a different uid than keygen
+    print(f"[keygen] public -> {public_path} ({public_path.stat().st_size} B), "
+          f"secret -> {secret_path}")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--public", default="keys/public.ctx")
+    ap.add_argument("--secret", default="keys/secret.ctx")
+    a = ap.parse_args()
+    generate(Path(a.public), Path(a.secret))
+
+
+if __name__ == "__main__":
+    main()
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/crypto/validation.py
+# ============================================================================
+"""Mathematical validation of encrypted FedAvg (the Week-2 mid-review evidence).
+
+Each check returns a dict {name, passed, ...measurements}. ``run_all`` aggregates them into one
+report. Nothing here is mocked: real CKKS ciphertexts, real aggregator code.
+
+What is validated
+  1. Homomorphism      Dec(sum_k p_k * Enc(w_k)) == sum_k p_k * w_k   within CKKS precision
+  2. Algebraic laws    order invariance, idempotence (all-equal inputs), linearity, dropout
+                       renormalisation (aggregating a subset == FedAvg over that subset)
+  3. Blindness         the aggregator context cannot decrypt, never contains the secret key,
+                       refuses to start with one, and rejects malformed ciphertexts
+  4. Equivalence       full training runs, plain vs encrypted, same seeds: trajectories match
+  5. Cost              measured ciphertext expansion factor vs plaintext float64
+"""
+
+from __future__ import annotations
+
+import itertools
+import tempfile
+import time
+from pathlib import Path
+
+import numpy as np
+
+from swarm.config import ExperimentConfig
+from swarm.crypto import ckks
+from swarm.fl.aggregation import EncryptedAggregator, PlainAggregator
+
+# CKKS(N=8192, scale 2^40) typically errs ~1e-7 on O(1) data; we allow 100x headroom.
+ATOL = 1e-5
+
+
+def _setup(cfg: ExperimentConfig | None = None):
+    cfg = cfg or ExperimentConfig()
+    sk = ckks.new_secret_context(cfg.poly_modulus_degree, cfg.coeff_mod_bit_sizes, cfg.scale_bits)
+    pub = ckks.load_context(ckks.export_public(sk), require_secret=False)
+    return cfg, sk, pub
+
+
+def check_homomorphism(trials: int = 12, seed: int = 0) -> dict:
+    cfg, sk, pub = _setup()
+    rng = np.random.default_rng(seed)
+    agg, plain = EncryptedAggregator(pub), PlainAggregator()
+    worst, rows = 0.0, []
+    for dim, mag, k in itertools.product((10, 4522, 9000), (1e-3, 1.0, 10.0), (2, 7)):
+        if len(rows) >= trials:
+            break
+        codec = ckks.CKKSCodec(sk, dim, cfg.poly_modulus_degree)
+        ws = [rng.normal(0, mag, dim) for _ in range(k)]
+        ns = [int(x) for x in rng.integers(1, 5000, k)]
+        got = codec.decrypt(agg.aggregate([codec.encrypt(w) for w in ws], ns))
+        err = float(np.max(np.abs(got - plain.aggregate(ws, ns))))
+        worst = max(worst, err / max(1.0, mag))
+        rows.append({"dim": dim, "magnitude": mag, "clients": k, "chunks": codec.n_chunks,
+                     "max_abs_err": err})
+    return {"name": "homomorphism: Dec(sum p_k Enc(w_k)) == sum p_k w_k", "passed": worst < ATOL,
+            "worst_relative_err": worst, "tolerance": ATOL, "trials": rows}
+
+
+def check_algebraic_laws(seed: int = 1) -> dict:
+    cfg, sk, pub = _setup()
+    rng = np.random.default_rng(seed)
+    dim, k = 4522, 6
+    codec = ckks.CKKSCodec(sk, dim, cfg.poly_modulus_degree)
+    agg = EncryptedAggregator(pub)
+    ws = [rng.normal(size=dim) for _ in range(k)]
+    ns = [int(x) for x in rng.integers(5, 900, k)]
+    cts = [codec.encrypt(w) for w in ws]
+    base = codec.decrypt(agg.aggregate(cts, ns))
+
+    perm = rng.permutation(k)
+    permuted = codec.decrypt(agg.aggregate([cts[i] for i in perm], [ns[i] for i in perm]))
+    order_err = float(np.max(np.abs(base - permuted)))
+
+    same = rng.normal(size=dim)
+    ct_same = codec.encrypt(same)
+    idem = codec.decrypt(agg.aggregate([ct_same] * 4, [10, 20, 30, 40]))
+    idem_err = float(np.max(np.abs(idem - same)))
+
+    alpha = 3.7
+    scaled = codec.decrypt(agg.aggregate([codec.encrypt(alpha * w) for w in ws], ns))
+    lin_err = float(np.max(np.abs(scaled - alpha * base)))
+
+    sub = [0, 2, 5]
+    drop = codec.decrypt(agg.aggregate([cts[i] for i in sub], [ns[i] for i in sub]))
+    ref = PlainAggregator().aggregate([ws[i] for i in sub], [ns[i] for i in sub])
+    drop_err = float(np.max(np.abs(drop - ref)))
+
+    errs = {"order_invariance": order_err, "idempotence": idem_err, "linearity": lin_err,
+            "dropout_renormalisation": drop_err}
+    return {"name": "algebraic laws of encrypted FedAvg", "passed": max(errs.values()) < ATOL * 4,
+            "max_abs_errors": errs, "tolerance": ATOL * 4}
+
+
+def check_blindness() -> dict:
+    cfg, sk, pub = _setup()
+    codec = ckks.CKKSCodec(sk, 100, cfg.poly_modulus_degree)
+    chunks = codec.encrypt(np.arange(100, dtype=float))
+    results: dict[str, bool] = {}
+
+    results["public context has no secret key"] = not pub.has_secret_key()
+    try:
+        import tenseal as ts
+
+        ts.ckks_vector_from(pub, chunks[0]).decrypt()
+        results["aggregator context cannot decrypt"] = False
+    except Exception:
+        results["aggregator context cannot decrypt"] = True
+    try:
+        ckks.load_context(ckks.export_secret(sk), require_secret=False)
+        results["aggregator refuses secret context"] = False
+    except ckks.CryptoError:
+        results["aggregator refuses secret context"] = True
+    try:
+        EncryptedAggregator(sk)
+        results["EncryptedAggregator refuses secret context"] = False
+    except ckks.CryptoError:
+        results["EncryptedAggregator refuses secret context"] = True
+    blob = ckks.export_public(sk)
+    results["public blob smaller than secret blob"] = len(blob) < len(ckks.export_secret(sk))
+    for label, bad in {"garbage bytes": [b"not a ciphertext"],
+                       "wrong chunk count": chunks + chunks,
+                       "truncated ciphertext": [chunks[0][:200]]}.items():
+        try:
+            ckks.validate_ciphertext_chunks(pub, bad, 100, cfg.poly_modulus_degree // 2)
+            results[f"rejects {label}"] = False
+        except ckks.CryptoError:
+            results[f"rejects {label}"] = True
+    # a ciphertext must not reveal its plaintext: serialized bytes carry no float64 pattern
+    raw = np.arange(100, dtype=np.float64).tobytes()
+    results["ciphertext bytes do not contain the plaintext"] = raw not in chunks[0]
+    return {"name": "aggregator blindness & input hardening", "passed": all(results.values()),
+            "checks": results}
+
+
+def check_end_to_end_equivalence(rounds: int = 6) -> dict:
+    from swarm.data.prepare import prepare
+    from swarm.sim.engine import run_simulation
+
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        prepare(d, dataset="synthetic", n_samples=5000, nodes=16, alpha=0.3, seed=3, min_size=40)
+        res = {}
+        for mode in ("plain", "fhe"):
+            cfg = ExperimentConfig(mode=mode, rounds=rounds, participation=0.5, min_selected=3)
+            res[mode] = run_simulation(d, cfg, mode=mode, keep_weights=True)
+    drift = [float(np.max(np.abs(a - b))) for a, b in
+             zip(res["plain"].global_weights, res["fhe"].global_weights, strict=True)]
+    acc_gap = max(abs(a["test_acc"] - b["test_acc"]) for a, b in
+                  zip(res["plain"].history, res["fhe"].history, strict=True))
+    return {"name": "training equivalence: plain FedAvg vs encrypted FedAvg",
+            "passed": max(drift) < 1e-4 and acc_gap < 0.01,
+            "rounds": rounds, "max_weight_drift_per_round": drift,
+            "max_weight_drift": max(drift), "max_test_acc_gap": acc_gap,
+            "final_acc_plain": res["plain"].final_acc, "final_acc_fhe": res["fhe"].final_acc}
+
+
+def check_cost(n_params: int = 4522) -> dict:
+    cfg, sk, pub = _setup()
+    codec = ckks.CKKSCodec(sk, n_params, cfg.poly_modulus_degree)
+    w = np.random.default_rng(0).normal(size=n_params)
+    t0 = time.perf_counter()
+    ct = codec.encrypt(w)
+    enc_s = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    codec.decrypt(ct)
+    dec_s = time.perf_counter() - t0
+    size = sum(len(c) for c in ct)
+    return {"name": "cost of encryption (informational)", "passed": True, "n_params": n_params,
+            "ciphertext_chunks": len(ct), "ciphertext_bytes": size, "plaintext_bytes": n_params * 8,
+            "expansion_factor": size / (n_params * 8), "encrypt_s": enc_s, "decrypt_s": dec_s}
+
+
+def run_all(quick: bool = False) -> dict:
+    checks = [check_homomorphism(trials=6 if quick else 12), check_algebraic_laws(),
+              check_blindness(), check_end_to_end_equivalence(rounds=4 if quick else 6),
+              check_cost()]
+    return {"passed": all(c["passed"] for c in checks), "checks": checks}
+
+
+def to_markdown(report: dict) -> str:
+    lines = ["# Encrypted aggregation - validation report", "",
+             f"**Overall: {'PASS' if report['passed'] else 'FAIL'}**", ""]
+    for c in report["checks"]:
+        lines += [f"## {'PASS' if c['passed'] else 'FAIL'} - {c['name']}", ""]
+        for k, v in c.items():
+            if k in ("name", "passed", "trials", "max_weight_drift_per_round"):
+                continue
+            if isinstance(v, dict):
+                lines.append(f"- **{k}**:")
+                lines += [f"  - {kk}: `{vv}`" for kk, vv in v.items()]
+            else:
+                lines.append(f"- **{k}**: `{v}`")
+        if "trials" in c:
+            lines += ["", "| dim | magnitude | clients | chunks | max abs err |", "|---|---|---|---|---|"]
+            lines += [f"| {t['dim']} | {t['magnitude']} | {t['clients']} | {t['chunks']} | "
+                      f"{t['max_abs_err']:.2e} |" for t in c["trials"]]
+        lines.append("")
+    return "\n".join(lines)
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/data/__init__.py
+# ============================================================================
+# (empty file / package marker)
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/data/datasets.py
+# ============================================================================
+"""Dataset loaders. Everything except ``mnist`` works fully offline."""
+
+from __future__ import annotations
+
+import numpy as np
+
+
+def load_dataset(name: str, n_samples: int = 30_000, seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
+    if name == "synthetic":
+        # 'IoT sensor' style tabular data: 32 features, 10 classes, 2 sub-clusters per class.
+        from sklearn.datasets import make_classification
+
+        x, y = make_classification(
+            n_samples=n_samples, n_features=32, n_informative=24, n_redundant=4,
+            n_classes=10, n_clusters_per_class=2, class_sep=2.0, flip_y=0.01,
+            random_state=seed,
+        )
+        return x.astype(np.float64), y.astype(np.int64)
+    if name == "digits":
+        from sklearn.datasets import load_digits
+
+        d = load_digits()
+        return d.data.astype(np.float64), d.target.astype(np.int64)
+    if name == "mnist":  # needs internet on first use (cached by scikit-learn afterwards)
+        from sklearn.datasets import fetch_openml
+
+        d = fetch_openml("mnist_784", version=1, as_frame=False, parser="auto")
+        x = d.data.astype(np.float64) / 255.0
+        y = d.target.astype(np.int64)
+        if n_samples and n_samples < len(y):
+            idx = np.random.default_rng(seed).choice(len(y), n_samples, replace=False)
+            x, y = x[idx], y[idx]
+        return x, y
+    raise ValueError(f"unknown dataset {name!r} (synthetic | digits | mnist)")
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/data/partition.py
+# ============================================================================
+"""Non-IID partitioning for a heterogeneous swarm.
+
+The usual benchmark recipe (Dirichlet label skew) gives every client the same expected data
+volume. Real swarms are not like that: a gateway holds far more data than a battery sensor.
+``capacity_dirichlet_partition`` fuses both effects in one distribution:
+
+    for every class c:  p_c ~ Dirichlet(alpha * K * w)       w_k = capacity_k / sum(capacity)
+
+* E[share of node k] = w_k  -> data *volume* follows device capacity (quantity skew)
+* alpha controls label skew; with equal capacities it reduces to the standard Dir(alpha).
+
+``heterogeneity_report`` then quantifies how non-IID the result really is, so "highly non-IID"
+is a measured number in the report, not a claim.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+
+def capacity_dirichlet_partition(
+    y: np.ndarray,
+    capacities: np.ndarray,
+    alpha: float,
+    rng: np.random.Generator,
+    min_size: int = 30,
+    max_tries: int = 200,
+) -> list[np.ndarray]:
+    y = np.asarray(y)
+    k = len(capacities)
+    if len(y) < k * min_size:
+        raise ValueError(f"{len(y)} samples cannot give {k} nodes at least {min_size} each")
+    w = np.asarray(capacities, dtype=np.float64)
+    w = w / w.sum()
+    conc = np.maximum(alpha * k * w, 1e-2)
+    classes = np.unique(y)
+
+    best: list[list[int]] | None = None
+    for _ in range(max_tries):
+        parts: list[list[int]] = [[] for _ in range(k)]
+        for c in classes:
+            idx = np.where(y == c)[0]
+            rng.shuffle(idx)
+            p = rng.dirichlet(conc)
+            if not np.all(np.isfinite(p)) or p.sum() <= 0:
+                p = w
+            cuts = (np.cumsum(p) * len(idx)).astype(int)[:-1]
+            for node, chunk in enumerate(np.split(idx, cuts)):
+                parts[node].extend(chunk.tolist())
+        best = parts
+        if min(len(p) for p in parts) >= min_size:
+            break
+
+    assert best is not None
+    # Guarantee: nobody is below min_size. Move samples from the largest node(s) to the needy.
+    sizes = [len(p) for p in best]
+    for node in np.argsort(sizes):
+        while len(best[node]) < min_size:
+            donor = int(np.argmax([len(p) for p in best]))
+            if len(best[donor]) <= min_size:
+                break
+            best[node].append(best[donor].pop(int(rng.integers(len(best[donor])))))
+    return [np.array(sorted(p), dtype=np.int64) for p in best]
+
+
+def heterogeneity_report(y: np.ndarray, parts: list[np.ndarray], num_classes: int) -> dict:
+    """Measured non-IID-ness of a partition.
+
+    * mean_jsd / max_jsd   Jensen-Shannon divergence (base 2, in [0,1]) between each node's label
+                           distribution and the global one. 0 = perfectly IID.
+    * noniid_score         mean_jsd, i.e. 0 (IID) .. 1 (every node holds a disjoint label set)
+    * effective_classes    exp(entropy) per node: how many classes a node 'really' sees
+    * size_gini            Gini coefficient of node data sizes (quantity skew)
+    """
+    y = np.asarray(y)
+    glob = np.bincount(y, minlength=num_classes).astype(np.float64)
+    glob /= glob.sum()
+
+    def kl(p, q):
+        m = p > 0
+        return float(np.sum(p[m] * np.log2(p[m] / q[m])))
+
+    jsds, eff, sizes = [], [], []
+    for part in parts:
+        cnt = np.bincount(y[part], minlength=num_classes).astype(np.float64)
+        sizes.append(len(part))
+        p = cnt / max(cnt.sum(), 1.0)
+        m = 0.5 * (p + glob)
+        jsds.append(0.5 * kl(p, m) + 0.5 * kl(glob, m))
+        nz = p[p > 0]
+        eff.append(float(np.exp(-np.sum(nz * np.log(nz)))))
+    s = np.sort(np.array(sizes, dtype=np.float64))
+    n = len(s)
+    gini = float((2 * np.sum((np.arange(1, n + 1)) * s) / (n * s.sum())) - (n + 1) / n)
+    return {
+        "n_nodes": n,
+        "noniid_score": float(np.mean(jsds)),
+        "mean_jsd": float(np.mean(jsds)),
+        "max_jsd": float(np.max(jsds)),
+        "mean_effective_classes": float(np.mean(eff)),
+        "min_effective_classes": float(np.min(eff)),
+        "size_gini": gini,
+        "size_min": int(s.min()),
+        "size_median": float(np.median(s)),
+        "size_max": int(s.max()),
+    }
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/data/prepare.py
+# ============================================================================
+"""Create isolated per-node shards on disk.
+
+    python -m swarm.data.prepare --nodes 120 --alpha 0.2 --out data/shards
+
+Each node later receives *only its own* ``node-XXXX.npz`` (bind-mounted read-only into exactly
+one container), so "raw data never leaves the device" is true by construction in the Docker
+topology. A held-out ``global_test.npz`` is written for the in-process simulator only; it is
+never mounted into any node or the aggregator.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+
+from swarm.data.datasets import load_dataset
+from swarm.data.partition import capacity_dirichlet_partition, heterogeneity_report
+from swarm.profiles import DEFAULT_MIX, DEVICE_PROFILES, assign_device_classes, parse_mix
+
+
+def node_id(i: int) -> str:
+    return f"node-{i:04d}"
+
+
+def prepare(
+    out: Path,
+    *,
+    dataset: str = "synthetic",
+    n_samples: int = 30_000,
+    nodes: int = 100,
+    alpha: float = 0.3,
+    mix: str = DEFAULT_MIX,
+    seed: int = 42,
+    val_frac: float = 0.2,
+    test_frac: float = 0.15,
+    min_size: int = 30,
+    feature_shift: float = 0.0,
+) -> dict:
+    out.mkdir(parents=True, exist_ok=True)
+    for old in out.glob("node-*.npz"):
+        old.unlink()
+    rng = np.random.default_rng(seed)
+
+    x, y = load_dataset(dataset, n_samples=n_samples, seed=seed)
+    num_classes = int(y.max()) + 1
+    order = rng.permutation(len(y))
+    n_test = int(len(y) * test_frac)
+    test_idx, pool_idx = order[:n_test], order[n_test:]
+
+    # Standardise using pool statistics (in a real deployment: pre-agreed public normalisation).
+    mu, sd = x[pool_idx].mean(axis=0), x[pool_idx].std(axis=0) + 1e-8
+    x = (x - mu) / sd
+    np.savez_compressed(out / "global_test.npz", x=x[test_idx].astype(np.float32), y=y[test_idx])
+
+    classes = assign_device_classes(nodes, parse_mix(mix), seed)
+    caps = np.array([DEVICE_PROFILES[c].capacity for c in classes])
+    xp, yp = x[pool_idx], y[pool_idx]
+    parts = capacity_dirichlet_partition(yp, caps, alpha, rng, min_size=min_size)
+    report = heterogeneity_report(yp, parts, num_classes)
+
+    h = hashlib.sha256()
+    manifest_nodes = []
+    for i, part in enumerate(parts):
+        nid = node_id(i + 1)
+        h.update(nid.encode() + part.tobytes())
+        xi, yi = xp[part].copy(), yp[part].copy()
+        if feature_shift > 0:  # per-device sensor drift: gain and bias
+            gain = rng.normal(1.0, feature_shift)
+            bias = rng.normal(0.0, feature_shift, size=xi.shape[1])
+            xi = xi * gain + bias
+        perm = rng.permutation(len(yi))
+        n_val = max(4, int(len(yi) * val_frac))
+        v, t = perm[:n_val], perm[n_val:]
+        np.savez_compressed(out / f"{nid}.npz", x_train=xi[t].astype(np.float32), y_train=yi[t],
+                            x_val=xi[v].astype(np.float32), y_val=yi[v])
+        manifest_nodes.append({
+            "node_id": nid, "device_class": classes[i], "n_train": int(len(t)),
+            "n_val": int(len(v)),
+            "label_counts": np.bincount(yi, minlength=num_classes).tolist(),
+        })
+
+    manifest = {
+        "dataset": dataset, "input_dim": int(x.shape[1]), "num_classes": num_classes,
+        "n_nodes": nodes, "alpha": alpha, "mix": mix, "seed": seed,
+        "feature_shift": feature_shift, "partition_sha256": h.hexdigest(),
+        "heterogeneity": report, "nodes": manifest_nodes,
+    }
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    try:
+        _plot_heatmap(manifest, out / "heterogeneity.png")
+    except Exception as exc:  # matplotlib is optional
+        print(f"[prepare] heatmap skipped: {exc}")
+    return manifest
+
+
+def _plot_heatmap(manifest: dict, path: Path) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    counts = np.array([n["label_counts"] for n in manifest["nodes"]], dtype=float)
+    shares = counts / counts.sum(axis=1, keepdims=True)
+    cls = [n["device_class"] for n in manifest["nodes"]]
+    order = np.lexsort((-counts.sum(axis=1), cls))
+    fig, ax = plt.subplots(figsize=(8, max(4, len(order) * 0.06 + 2)))
+    im = ax.imshow(shares[order], aspect="auto", cmap="viridis", vmin=0, vmax=1)
+    ax.set_xlabel("class label")
+    ax.set_ylabel("edge nodes (sorted by device class, then data volume)")
+    hz = manifest["heterogeneity"]
+    ax.set_title(f"Label share per node  |  non-IID score {hz['noniid_score']:.2f}, "
+                 f"size Gini {hz['size_gini']:.2f}")
+    fig.colorbar(im, ax=ax, label="share of node's data")
+    fig.tight_layout()
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    ap.add_argument("--out", default="data/shards")
+    ap.add_argument("--dataset", default="synthetic", choices=["synthetic", "digits", "mnist"])
+    ap.add_argument("--samples", type=int, default=30_000)
+    ap.add_argument("--nodes", type=int, default=100)
+    ap.add_argument("--alpha", type=float, default=0.3, help="Dirichlet label skew (lower = harsher)")
+    ap.add_argument("--mix", default=DEFAULT_MIX)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--min-size", type=int, default=30)
+    ap.add_argument("--feature-shift", type=float, default=0.0)
+    a = ap.parse_args()
+    m = prepare(Path(a.out), dataset=a.dataset, n_samples=a.samples, nodes=a.nodes, alpha=a.alpha,
+                mix=a.mix, seed=a.seed, min_size=a.min_size, feature_shift=a.feature_shift)
+    hz = m["heterogeneity"]
+    print(f"[prepare] {m['n_nodes']} shards -> {a.out}")
+    print(f"[prepare] non-IID score={hz['noniid_score']:.3f}  mean effective classes="
+          f"{hz['mean_effective_classes']:.2f}/{m['num_classes']}  size gini={hz['size_gini']:.2f}  "
+          f"sizes min/median/max={hz['size_min']}/{hz['size_median']:.0f}/{hz['size_max']}")
+    print(f"[prepare] partition sha256={m['partition_sha256'][:16]}...")
+
+
+if __name__ == "__main__":
+    main()
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/fl/__init__.py
+# ============================================================================
+# (empty file / package marker)
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/fl/aggregation.py
+# ============================================================================
+"""FedAvg in two flavours that must agree: plaintext baseline and encrypted aggregation."""
+
+from __future__ import annotations
+
+import numpy as np
+import tenseal as ts
+
+from swarm.crypto import ckks
+
+
+def fedavg_weights(n_samples: list[int]) -> list[float]:
+    total = float(sum(n_samples))
+    if total <= 0:
+        raise ValueError("total sample count must be positive")
+    w = [n / total for n in n_samples]
+    w[-1] = 1.0 - sum(w[:-1])  # make the sum exactly 1.0 despite float rounding
+    return w
+
+
+class PlainAggregator:
+    """Week-1 baseline: the server sees every client's raw weights."""
+
+    def aggregate(self, weights: list[np.ndarray], n_samples: list[int]) -> np.ndarray:
+        coef = fedavg_weights(n_samples)
+        out = np.zeros_like(weights[0], dtype=np.float64)
+        for c, w in zip(coef, weights, strict=True):
+            out += c * np.asarray(w, dtype=np.float64)
+        return out
+
+
+class EncryptedAggregator:
+    """Week-2: weighted averaging directly on CKKS ciphertexts (public context only)."""
+
+    def __init__(self, public_ctx: ts.Context):
+        if public_ctx.has_secret_key():
+            raise ckks.CryptoError("EncryptedAggregator must not hold the secret key")
+        self.ctx = public_ctx
+
+    def aggregate(self, uploads: list[list[bytes]], n_samples: list[int]) -> list[bytes]:
+        return ckks.aggregate_weighted(self.ctx, uploads, fedavg_weights(n_samples))
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/fl/selection.py
+# ============================================================================
+"""Deterministic client sampling shared by the aggregator and the in-process simulator."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+
+def select_participants(node_ids: list[str], participation: float, min_selected: int,
+                        seed: int, round_id: int, attempt: int) -> list[str]:
+    ids = sorted(node_ids)
+    k = min(len(ids), max(min_selected, math.ceil(participation * len(ids))))
+    rng = np.random.default_rng([seed, round_id, attempt])
+    pick = rng.choice(len(ids), size=k, replace=False)
+    return sorted(ids[i] for i in pick)
+
+
+def dropout_draw(node_id_crc: int, round_id: int, attempt: int, p: float) -> bool:
+    """True => this device silently vanishes this round (separate RNG stream from training)."""
+    return bool(np.random.default_rng([node_id_crc, round_id, attempt, 99]).random() < p)
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/models/__init__.py
+# ============================================================================
+# (empty file / package marker)
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/models/mlp.py
+# ============================================================================
+"""A small numpy MLP with a *flat parameter vector* interface.
+
+Why numpy and not PyTorch on the edge? The swarm runs hundreds of containers; an edge device
+should not need a 1 GB ML framework just to train a tiny network. The aggregator and the
+cryptography only ever see a flat float64 vector, so a PyTorch model can be swapped in later by
+implementing the same four members: ``n_params``, ``get_flat``, ``set_flat``, ``loss_and_grad``.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+
+class MLP:
+    def __init__(self, dims: list[int] | tuple[int, ...], seed: int = 0):
+        if len(dims) < 2:
+            raise ValueError("dims needs at least input and output size")
+        self.dims = tuple(int(d) for d in dims)
+        self._shapes: list[tuple[int, int]] = list(zip(self.dims[:-1], self.dims[1:], strict=True))
+        self.n_params = sum(i * o + o for i, o in self._shapes)
+        self.theta = np.zeros(self.n_params, dtype=np.float64)
+        rng = np.random.default_rng(seed)
+        for (w, b), (i, o) in zip(self._views(), self._shapes, strict=True):
+            w[...] = rng.normal(0.0, np.sqrt(2.0 / i), size=(i, o))  # He init
+            b[...] = 0.0
+
+    # ---- flat parameter interface -------------------------------------------------------
+    def get_flat(self) -> np.ndarray:
+        return self.theta.copy()
+
+    def set_flat(self, vec: np.ndarray) -> None:
+        vec = np.asarray(vec, dtype=np.float64).ravel()
+        if vec.shape[0] != self.n_params:
+            raise ValueError(f"expected {self.n_params} params, got {vec.shape[0]}")
+        self.theta[:] = vec
+
+    def _views(self, flat: np.ndarray | None = None):
+        flat = self.theta if flat is None else flat
+        out, pos = [], 0
+        for i, o in self._shapes:
+            w = flat[pos:pos + i * o].reshape(i, o)
+            pos += i * o
+            b = flat[pos:pos + o]
+            pos += o
+            out.append((w, b))
+        return out
+
+    # ---- forward / backward -------------------------------------------------------------
+    def _forward(self, x: np.ndarray):
+        acts, pre = [x], []
+        h = x
+        layers = self._views()
+        for li, (w, b) in enumerate(layers):
+            z = h @ w + b
+            pre.append(z)
+            h = np.maximum(z, 0.0) if li < len(layers) - 1 else z
+            acts.append(h)
+        return acts, pre
+
+    def logits(self, x: np.ndarray) -> np.ndarray:
+        return self._forward(x)[0][-1]
+
+    @staticmethod
+    def _softmax(z: np.ndarray) -> np.ndarray:
+        z = z - z.max(axis=1, keepdims=True)
+        e = np.exp(z)
+        return e / e.sum(axis=1, keepdims=True)
+
+    def loss_and_grad(self, x: np.ndarray, y: np.ndarray) -> tuple[float, np.ndarray]:
+        n = x.shape[0]
+        acts, pre = self._forward(x)
+        p = self._softmax(acts[-1])
+        loss = float(-np.mean(np.log(p[np.arange(n), y] + 1e-12)))
+        dz = p.copy()
+        dz[np.arange(n), y] -= 1.0
+        dz /= n
+        grad = np.zeros_like(self.theta)
+        gviews = self._views(grad)
+        layers = self._views()
+        for li in range(len(layers) - 1, -1, -1):
+            gw, gb = gviews[li]
+            gw[...] = acts[li].T @ dz
+            gb[...] = dz.sum(axis=0)
+            if li > 0:
+                dz = (dz @ layers[li][0].T) * (pre[li - 1] > 0)
+        return loss, grad
+
+    # ---- evaluation ---------------------------------------------------------------------
+    def evaluate(self, x: np.ndarray, y: np.ndarray) -> tuple[float, float]:
+        if len(y) == 0:
+            return float("nan"), float("nan")
+        logits = self.logits(x)
+        p = self._softmax(logits)
+        loss = float(-np.mean(np.log(p[np.arange(len(y)), y] + 1e-12)))
+        acc = float(np.mean(logits.argmax(axis=1) == y))
+        return loss, acc
+
+
+def local_sgd(model: MLP, x: np.ndarray, y: np.ndarray, *, epochs: int, batch_size: int,
+              lr: float, rng: np.random.Generator, prox_mu: float = 0.0,
+              anchor: np.ndarray | None = None) -> float:
+    """Mini-batch SGD on the local shard. ``prox_mu`` > 0 turns FedAvg into FedProx.
+
+    The proximal term mu/2 * ||w - w_global||^2 limits client drift on non-IID data.
+    Returns the mean training loss of the last epoch.
+    """
+    n = x.shape[0]
+    if n == 0:
+        return float("nan")
+    if prox_mu > 0 and anchor is None:
+        anchor = model.get_flat()
+    last = float("nan")
+    for _ in range(epochs):
+        order = rng.permutation(n)
+        losses = []
+        for s in range(0, n, batch_size):
+            idx = order[s:s + batch_size]
+            loss, grad = model.loss_and_grad(x[idx], y[idx])
+            if prox_mu > 0:
+                grad = grad + prox_mu * (model.theta - anchor)
+            model.theta -= lr * grad
+            losses.append(loss * len(idx))
+        last = float(np.sum(losses) / n)
+    return last
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/node/__init__.py
+# ============================================================================
+# (empty file / package marker)
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/node/client.py
+# ============================================================================
+"""Edge node: one process per simulated device (one container in the Docker swarm).
+
+Life cycle: wait for aggregator -> enrol -> poll status -> when selected: download global model,
+decrypt (fhe), score it on local validation data, train locally, encrypt, sign, upload.
+Raw data never leaves this process; in fhe mode neither do plaintext weights.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import random
+import sys
+import time
+from pathlib import Path
+
+import httpx
+import numpy as np
+
+from swarm import security, wire
+from swarm.config import ExperimentConfig
+from swarm.crypto import ckks
+from swarm.fl.selection import dropout_draw
+from swarm.node.trainer import LocalTrainer, Shard
+from swarm.profiles import DEVICE_PROFILES
+
+log = logging.getLogger("swarm.node")
+
+
+class EdgeNode:
+    def __init__(self, node_id: str, shard_path: str, server_url: str, enroll_secret: str,
+                 device_class: str = "phone", secret_ctx_path: str | None = None,
+                 time_scale: float = 1.0, poll_s: float = 1.0, emulate: bool = True):
+        self.node_id = node_id
+        self.shard = Shard.load(shard_path)
+        self.profile = DEVICE_PROFILES[device_class]
+        self.url = server_url.rstrip("/")
+        self.enroll_secret = enroll_secret
+        self.secret_ctx_path = secret_ctx_path
+        self.time_scale, self.poll_s, self.emulate = time_scale, poll_s, emulate
+        self.http = httpx.Client(timeout=60.0)
+        self.token = ""
+        self.cfg: ExperimentConfig | None = None
+        self.trainer: LocalTrainer | None = None
+        self.codec: ckks.CKKSCodec | None = None
+        self.done: set[tuple] = set()
+
+    # ------------------------------------------------------------------ plumbing
+    def _headers(self) -> dict:
+        return {"Authorization": f"Bearer {self.token}", "X-Node-Id": self.node_id}
+
+    def _wait_for_server(self, max_wait: float = 180.0) -> None:
+        t0, delay = time.time(), 0.5
+        while True:
+            try:
+                if self.http.get(f"{self.url}/healthz").status_code == 200:
+                    return
+            except httpx.HTTPError:
+                pass
+            if time.time() - t0 > max_wait:
+                raise SystemExit(f"{self.node_id}: aggregator unreachable at {self.url}")
+            time.sleep(delay)
+            delay = min(delay * 1.5, 3.0)
+
+    def register(self) -> None:
+        r = self.http.post(f"{self.url}/register", json={
+            "node_id": self.node_id, "device_class": self.profile.name,
+            "n_train": len(self.shard.y_train), "n_val": len(self.shard.y_val),
+            "enroll_secret": self.enroll_secret})
+        r.raise_for_status()
+        data = r.json()
+        self.token = data["token"]
+        self.cfg = ExperimentConfig.from_dict(data["config"])
+        cfg = self.cfg
+        if self.shard.x_train.shape[1] != cfg.input_dim:
+            raise SystemExit(f"shard has {self.shard.x_train.shape[1]} features but the experiment "
+                             f"expects {cfg.input_dim} (set SWARM_INPUT_DIM / SWARM_NUM_CLASSES)")
+        self.trainer = LocalTrainer(self.node_id, self.shard, cfg)
+        if cfg.mode == "fhe":
+            if not self.secret_ctx_path:
+                raise SystemExit("fhe mode needs the secret context (SWARM_SECRET_CTX)")
+            ctx = ckks.load_context(Path(self.secret_ctx_path).read_bytes(), require_secret=True)
+            self.codec = ckks.CKKSCodec(ctx, self.trainer.model.n_params, cfg.poly_modulus_degree)
+
+    def _sleep(self, seconds: float) -> None:
+        if self.emulate and seconds > 0:
+            time.sleep(seconds * self.time_scale)
+
+    # ------------------------------------------------------------------ one round
+    def _download_global(self, expect_version: int) -> bool:
+        r = self.http.get(f"{self.url}/global", headers=self._headers())
+        r.raise_for_status()
+        version = int(r.headers.get("x-model-version", "0"))
+        if version != expect_version:
+            log.warning("%s: global version %d != expected %d, skipping", self.node_id, version,
+                        expect_version)
+            return False
+        if r.status_code == 204:
+            return True  # version 0: every node already holds the same seeded initial model
+        self._sleep(len(r.content) * 8 / (self.profile.bw_kbps * 1000))
+        chunks = wire.unpack(r.content)
+        if self.cfg.mode == "fhe":
+            flat = self.codec.decrypt(chunks)
+        else:
+            flat = np.frombuffer(chunks[0], dtype=np.float64)
+        self.trainer.set_global(flat)
+        return True
+
+    def do_train_round(self, round_id: int, attempt: int) -> None:
+        if not self._download_global(round_id - 1):
+            return
+        ev = self.trainer.evaluate_global()  # score the model we just received (version r-1)
+        if dropout_draw(self.trainer.crc, round_id, attempt, self.profile.dropout_p) \
+                and self.emulate:
+            log.info("%s (%s) went offline in round %d", self.node_id, self.profile.name, round_id)
+            return
+        t0 = time.perf_counter()
+        weights, loss = self.trainer.train(round_id)
+        took = time.perf_counter() - t0
+        self._sleep(max(0.0, (self.profile.compute_x - 1.0) * took))  # straggler emulation
+        if self.cfg.mode == "fhe":
+            chunks = self.codec.encrypt(weights)  # encrypted BEFORE leaving the device
+        else:
+            chunks = [weights.astype(np.float64).tobytes()]
+        meta = {"n_samples": self.trainer.n_train, "train_loss": loss, "eval_prev_global": ev}
+        body = wire.pack([json.dumps(meta).encode(), *chunks])
+        self._sleep(len(body) * 8 / (self.profile.bw_kbps * 1000))  # uplink emulation
+        sig = security.sign_update(self.token, self.node_id, round_id, attempt, body)
+        r = self.http.post(f"{self.url}/update", content=body, headers={
+            **self._headers(), "X-Round": str(round_id), "X-Attempt": str(attempt),
+            "X-Signature": sig, "Content-Type": "application/octet-stream"})
+        if r.status_code != 200:
+            log.warning("%s: update rejected (%d): %s", self.node_id, r.status_code, r.text)
+
+    def do_eval(self, round_id: int, attempt: int, version: int) -> None:
+        if not self._download_global(version):
+            return
+        ev = self.trainer.evaluate_global()
+        r = self.http.post(f"{self.url}/eval", headers=self._headers(),
+                           json={"round": round_id, "attempt": attempt, "eval": ev})
+        if r.status_code != 200:
+            log.warning("%s: eval rejected (%d): %s", self.node_id, r.status_code, r.text)
+
+    # ------------------------------------------------------------------ main loop
+    def run(self) -> int:
+        self._wait_for_server()
+        self.register()
+        log.info("%s (%s) enrolled: %d train / %d val samples", self.node_id, self.profile.name,
+                 len(self.shard.y_train), len(self.shard.y_val))
+        failures = 0
+        while True:
+            try:
+                st = self.http.get(f"{self.url}/status", headers=self._headers())
+                st.raise_for_status()
+                s = st.json()
+                failures = 0
+            except httpx.HTTPError as exc:
+                failures += 1
+                if failures > 40:
+                    log.error("%s: lost the aggregator (%s)", self.node_id, exc)
+                    return 1
+                time.sleep(1.0)
+                continue
+            if s["phase"] == "finished":
+                log.info("%s: swarm finished", self.node_id)
+                return 0
+            key = (s["phase"], s["round"], s["attempt"])
+            if s["selected"] and not s["already_submitted"] and key not in self.done:
+                self.done.add(key)
+                try:
+                    if s["phase"] == "collecting":
+                        self.do_train_round(s["round"], s["attempt"])
+                    else:
+                        self.do_eval(s["round"], s["attempt"], s["model_version"])
+                except httpx.HTTPError as exc:
+                    log.warning("%s: network error in %s: %s", self.node_id, key, exc)
+            time.sleep(self.poll_s * (0.6 + 0.8 * random.random()))  # jitter: no thundering herd
+
+
+def main() -> None:
+    logging.basicConfig(level=os.environ.get("SWARM_LOG", "INFO"),
+                        format="%(asctime)s %(name)s %(message)s")
+    e = os.environ.get
+    node = EdgeNode(
+        node_id=e("SWARM_NODE_ID", "node-0001"),
+        shard_path=e("SWARM_SHARD", "/data/shard.npz"),
+        server_url=e("SWARM_SERVER_URL", "http://aggregator:8080"),
+        enroll_secret=e("SWARM_ENROLL_SECRET", "dev-enroll-secret-change-me"),
+        device_class=e("SWARM_DEVICE_CLASS", "phone"),
+        secret_ctx_path=e("SWARM_SECRET_CTX"),
+        time_scale=float(e("SWARM_TIME_SCALE", "1.0")),
+        poll_s=float(e("SWARM_POLL_S", "1.0")),
+        emulate=e("SWARM_EMULATE", "1") == "1",
+    )
+    sys.exit(node.run())
+
+
+if __name__ == "__main__":
+    main()
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/node/trainer.py
+# ============================================================================
+"""Pure client-side learning logic, shared by the networked EdgeNode and the simulator."""
+
+from __future__ import annotations
+
+import zlib
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from swarm.config import ExperimentConfig
+from swarm.models.mlp import MLP, local_sgd
+
+
+@dataclass
+class Shard:
+    x_train: np.ndarray
+    y_train: np.ndarray
+    x_val: np.ndarray
+    y_val: np.ndarray
+
+    @classmethod
+    def load(cls, path: str | Path) -> Shard:
+        d = np.load(path)
+        return cls(d["x_train"].astype(np.float64), d["y_train"].astype(np.int64),
+                   d["x_val"].astype(np.float64), d["y_val"].astype(np.int64))
+
+
+def node_crc(node_id: str) -> int:
+    return zlib.crc32(node_id.encode())
+
+
+class LocalTrainer:
+    def __init__(self, node_id: str, shard: Shard, cfg: ExperimentConfig):
+        self.node_id, self.shard, self.cfg = node_id, shard, cfg
+        self.crc = node_crc(node_id)
+        self.model = MLP(cfg.dims, seed=cfg.model_seed)  # identical init on every node
+
+    @property
+    def n_train(self) -> int:
+        return int(len(self.shard.y_train))
+
+    def set_global(self, flat: np.ndarray) -> None:
+        self.model.set_flat(flat)
+
+    def evaluate_global(self) -> dict:
+        loss, acc = self.model.evaluate(self.shard.x_val, self.shard.y_val)
+        return {"loss": loss, "acc": acc, "n": int(len(self.shard.y_val))}
+
+    def train(self, round_id: int) -> tuple[np.ndarray, float]:
+        anchor = self.model.get_flat()
+        rng = np.random.default_rng([self.crc, round_id])
+        loss = local_sgd(self.model, self.shard.x_train, self.shard.y_train,
+                         epochs=self.cfg.local_epochs, batch_size=self.cfg.batch_size,
+                         lr=self.cfg.lr, rng=rng, prox_mu=self.cfg.prox_mu, anchor=anchor)
+        return self.model.get_flat(), loss
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/profiles.py
+# ============================================================================
+"""Device-class profiles: what makes a *swarm* different from a uniform pool of clients.
+
+Every simulated edge device belongs to a class. The class drives four things at once, so the
+data layer, the Docker layer and the runtime behaviour stay consistent with each other:
+
+  * capacity   - relative share of the training data the device holds (data-volume skew)
+  * dropout_p  - probability that a *selected* device silently disappears for a round
+  * compute_x  - slowdown factor of local training versus the fastest device (stragglers)
+  * bw_kbps    - uplink bandwidth used to emulate upload time of the (large) ciphertexts
+  * cpus/mem   - hard container limits generated into docker-compose.yml
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+
+@dataclass(frozen=True)
+class DeviceProfile:
+    name: str
+    capacity: float
+    dropout_p: float
+    compute_x: float
+    bw_kbps: int
+    cpus: float
+    mem_mb: int
+
+
+DEVICE_PROFILES: dict[str, DeviceProfile] = {
+    "phone": DeviceProfile("phone", capacity=1.0, dropout_p=0.10, compute_x=1.0,
+                           bw_kbps=8_000, cpus=0.50, mem_mb=160),
+    "iot": DeviceProfile("iot", capacity=0.35, dropout_p=0.20, compute_x=2.5,
+                         bw_kbps=500, cpus=0.25, mem_mb=128),
+    "gateway": DeviceProfile("gateway", capacity=3.0, dropout_p=0.03, compute_x=0.6,
+                             bw_kbps=50_000, cpus=1.00, mem_mb=192),
+}
+
+DEFAULT_MIX = "phone=0.55,iot=0.40,gateway=0.05"
+
+
+def parse_mix(text: str) -> dict[str, float]:
+    """Parse 'phone=0.5,iot=0.4,gateway=0.1' into a normalised dict."""
+    mix: dict[str, float] = {}
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        name, _, val = part.partition("=")
+        name = name.strip()
+        if name not in DEVICE_PROFILES:
+            raise ValueError(f"unknown device class {name!r}; known: {sorted(DEVICE_PROFILES)}")
+        mix[name] = float(val)
+    total = sum(mix.values())
+    if total <= 0:
+        raise ValueError("device mix must have positive total weight")
+    return {k: v / total for k, v in mix.items()}
+
+
+def assign_device_classes(n_nodes: int, mix: dict[str, float], seed: int) -> list[str]:
+    """Deterministically assign a class to each node (largest-remainder rounding, then shuffle)."""
+    names = list(mix)
+    raw = np.array([mix[k] * n_nodes for k in names])
+    counts = np.floor(raw).astype(int)
+    remainder = n_nodes - counts.sum()
+    order = np.argsort(-(raw - counts))
+    for i in range(remainder):
+        counts[order[i % len(names)]] += 1
+    classes = [n for n, c in zip(names, counts, strict=True) for _ in range(c)]
+    rng = np.random.default_rng(seed)
+    rng.shuffle(classes)
+    return classes
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/security.py
+# ============================================================================
+"""Authenticity + anti-replay for node uploads (simulation-grade, stdlib only).
+
+Registration hands each node a random bearer token. Every upload carries an HMAC-SHA256 over
+(node_id | round | attempt | sha256(body)) keyed with that token, so the aggregator can tell
+that a ciphertext really came from the enrolled node for *this* round attempt, and was not
+altered or replayed from an earlier round. This protects integrity/origin; confidentiality of
+the weights comes from CKKS, not from this module.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import secrets
+
+
+def new_token() -> str:
+    return secrets.token_hex(24)
+
+
+def sign_update(token: str, node_id: str, round_id: int, attempt: int, body: bytes) -> str:
+    msg = f"{node_id}|{round_id}|{attempt}|".encode() + hashlib.sha256(body).digest()
+    return hmac.new(token.encode(), msg, hashlib.sha256).hexdigest()
+
+
+def verify_update(token: str, node_id: str, round_id: int, attempt: int, body: bytes,
+                  signature: str) -> bool:
+    expected = sign_update(token, node_id, round_id, attempt, body)
+    return hmac.compare_digest(expected, signature or "")
+
+
+def constant_time_equals(a: str, b: str) -> bool:
+    return hmac.compare_digest(a.encode(), b.encode())
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/server/__init__.py
+# ============================================================================
+# (empty file / package marker)
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/server/app.py
+# ============================================================================
+"""FastAPI surface of the aggregator."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+from pathlib import Path
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel
+
+from swarm import wire
+from swarm.config import ExperimentConfig
+from swarm.crypto import ckks
+from swarm.server.coordinator import Coordinator, Reject
+
+log = logging.getLogger("swarm.server")
+
+
+class RegisterBody(BaseModel):
+    node_id: str
+    device_class: str = "phone"
+    n_train: int
+    n_val: int
+    enroll_secret: str
+
+
+def create_app(cfg: ExperimentConfig, *, public_ctx_path: str | None, out_dir: str,
+               enroll_secret: str, exit_when_done: bool = False,
+               linger_s: float = 8.0) -> FastAPI:
+    pub = None
+    if cfg.mode == "fhe":
+        if not public_ctx_path:
+            raise SystemExit("fhe mode requires SWARM_PUBLIC_CTX")
+        pub = ckks.load_context(Path(public_ctx_path).read_bytes(), require_secret=False)
+    coord = Coordinator(cfg, pub, Path(out_dir), enroll_secret)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app: FastAPI):
+        async def loop():
+            while True:
+                try:
+                    await coord.tick()
+                except Exception:
+                    log.exception("coordinator tick failed")
+                    raise
+                if coord.phase == "finished" and exit_when_done and coord.finished_at is not None:
+                    await asyncio.sleep(linger_s)
+                    srv = getattr(app.state, "uvicorn_server", None)
+                    if srv is not None:
+                        srv.should_exit = True
+                    return
+                await asyncio.sleep(0.2)
+
+        task = asyncio.create_task(loop())
+        yield
+        task.cancel()
+
+    app = FastAPI(title="SwarmShield aggregator", lifespan=lifespan)
+    app.state.coordinator = coord
+
+    @app.exception_handler(Reject)
+    async def _reject(_: Request, exc: Reject):
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status)
+
+    def auth(request: Request):
+        h = request.headers.get("authorization", "")
+        token = h[7:] if h.lower().startswith("bearer ") else None
+        return coord.authenticate(request.headers.get("x-node-id"), token)
+
+    @app.get("/healthz")
+    async def healthz():
+        return {"ok": True, "phase": coord.phase}
+
+    @app.post("/register")
+    async def register(body: RegisterBody):
+        info = coord.register(body.node_id, body.device_class, body.n_train, body.n_val,
+                              body.enroll_secret)
+        return {"token": info.token, "config": cfg.to_dict()}
+
+    @app.get("/status")
+    async def status(request: Request):
+        node = auth(request)
+        return coord.status(node.node_id)
+
+    @app.get("/global")
+    async def get_global(request: Request):
+        auth(request)
+        version, chunks = coord.current_global()
+        if chunks is None:
+            return Response(status_code=204, headers={"X-Model-Version": "0"})
+        body = wire.pack(chunks)
+        coord.bytes_out_total += len(body)
+        return Response(body, media_type="application/octet-stream",
+                        headers={"X-Model-Version": str(version)})
+
+    @app.post("/update")
+    async def update(request: Request):
+        node = auth(request)
+        body = await request.body()
+        try:
+            round_id = int(request.headers["x-round"])
+            attempt = int(request.headers["x-attempt"])
+            parts = wire.unpack(body)
+            meta = json.loads(parts[0])
+        except (KeyError, ValueError, IndexError) as exc:
+            raise Reject(422, f"malformed update: {exc}") from exc
+        await coord.submit_update(node, round_id, attempt,
+                                  request.headers.get("x-signature", ""), body, meta, parts[1:])
+        return {"accepted": True}
+
+    @app.post("/eval")
+    async def submit_eval(request: Request):
+        node = auth(request)
+        try:
+            data = await request.json()
+            round_id, attempt = int(data["round"]), int(data["attempt"])
+        except (KeyError, ValueError) as exc:
+            raise Reject(422, "malformed eval") from exc
+        coord.submit_eval(node, round_id, attempt, data.get("eval", {}))
+        return {"accepted": True}
+
+    @app.get("/history")
+    async def history():
+        return coord.snapshot()
+
+    return app
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/server/coordinator.py
+# ============================================================================
+"""Round orchestration for the aggregator (semi-synchronous federated rounds).
+
+Phases:  waiting -> collecting(round 1..R) -> aggregating -> ... -> eval -> finished
+
+A round closes as soon as every selected node has reported, OR the quorum has been reached and
+``straggler_grace_s`` has passed, OR the deadline passed with a quorum. If the deadline passes
+without a quorum the attempt is discarded and a fresh sample is drawn (same round number).
+
+Privacy boundary: in ``fhe`` mode this class only ever holds ciphertext bytes and a public
+CKKS context. The only plaintext it handles is non-sensitive metadata (n_samples, metrics).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from swarm import security
+from swarm.config import ExperimentConfig
+from swarm.crypto import ckks
+from swarm.fl.aggregation import EncryptedAggregator, PlainAggregator
+from swarm.fl.selection import select_participants
+
+log = logging.getLogger("swarm.coordinator")
+
+
+class Reject(Exception):
+    def __init__(self, status: int, detail: str):
+        super().__init__(detail)
+        self.status, self.detail = status, detail
+
+
+@dataclass
+class NodeInfo:
+    node_id: str
+    token: str
+    device_class: str
+    n_train: int
+    n_val: int
+
+
+@dataclass
+class Update:
+    n_samples: int
+    payload: list[bytes] | np.ndarray
+    train_loss: float
+    nbytes: int
+    t_received: float
+
+
+@dataclass
+class Coordinator:
+    cfg: ExperimentConfig
+    pub_ctx: object | None
+    out_dir: Path
+    enroll_secret: str
+    nodes: dict[str, NodeInfo] = field(default_factory=dict)
+    phase: str = "waiting"
+    round: int = 0
+    attempt: int = 0
+    selected: list[str] = field(default_factory=list)
+    updates: dict[str, Update] = field(default_factory=dict)
+    global_payload: list[bytes] | np.ndarray | None = None
+    global_version: int = 0
+    deadline: float = 0.0
+    quorum_at: float | None = None
+    round_started: float = 0.0
+    last_registration: float = 0.0
+    evals: dict[int, dict[str, dict]] = field(default_factory=dict)
+    history: list[dict] = field(default_factory=list)
+    bytes_in_total: int = 0
+    bytes_out_total: int = 0
+    finished_at: float | None = None
+
+    def __post_init__(self):
+        self.slots = self.cfg.poly_modulus_degree // 2
+        dims = self.cfg.dims
+        self.n_params = sum(i * o + o for i, o in zip(dims[:-1], dims[1:], strict=True))
+        if self.cfg.mode == "fhe":
+            if self.pub_ctx is None:
+                raise ValueError("fhe mode needs the public CKKS context")
+            self.aggregator = EncryptedAggregator(self.pub_ctx)  # raises if secret key present
+        elif self.cfg.mode == "plain":
+            self.aggregator = PlainAggregator()
+        else:
+            raise ValueError(f"unknown mode {self.cfg.mode!r}")
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        (self.out_dir / "config.json").write_text(json.dumps(self.cfg.to_dict(), indent=2))
+        (self.out_dir / "history.jsonl").write_text("")
+
+    # ------------------------------------------------------------------ registration / auth
+    def register(self, node_id: str, device_class: str, n_train: int, n_val: int,
+                 secret: str) -> NodeInfo:
+        if not security.constant_time_equals(secret, self.enroll_secret):
+            raise Reject(401, "bad enrollment secret")
+        if not node_id or len(node_id) > 64:
+            raise Reject(422, "invalid node_id")
+        info = NodeInfo(node_id, security.new_token(), device_class, int(n_train), int(n_val))
+        self.nodes[node_id] = info
+        self.last_registration = time.monotonic()
+        return info
+
+    def authenticate(self, node_id: str | None, token: str | None) -> NodeInfo:
+        info = self.nodes.get(node_id or "")
+        if info is None or not security.constant_time_equals(token or "", info.token):
+            raise Reject(401, "unknown node or bad token")
+        return info
+
+    # ------------------------------------------------------------------------ state machine
+    def _start_round(self, r: int, attempt: int) -> None:
+        self.round, self.attempt = r, attempt
+        self.selected = select_participants(list(self.nodes), self.cfg.participation,
+                                            self.cfg.min_selected, self.cfg.selection_seed,
+                                            r, attempt)
+        self.updates = {}
+        self.quorum_at = None
+        self.round_started = time.monotonic()
+        self.deadline = self.round_started + self.cfg.round_timeout_s
+        self.phase = "collecting"
+        log.info("round %d attempt %d: selected %d/%d nodes", r, attempt, len(self.selected),
+                 len(self.nodes))
+
+    def _start_eval(self) -> None:
+        self.round, self.attempt = self.cfg.rounds + 1, 0
+        self.selected = sorted(self.nodes)
+        self.updates = {}
+        self.round_started = time.monotonic()
+        self.deadline = self.round_started + self.cfg.round_timeout_s
+        self.phase = "eval"
+        log.info("final evaluation of global model v%d by %d nodes", self.global_version,
+                 len(self.selected))
+
+    def quorum_needed(self) -> int:
+        return max(1, math.ceil(self.cfg.quorum * len(self.selected)))
+
+    async def tick(self) -> None:
+        now = time.monotonic()
+        if self.phase == "waiting":
+            n = len(self.nodes)
+            ready = (self.cfg.expected_nodes and n >= self.cfg.expected_nodes) or (
+                n >= self.cfg.min_nodes and now - self.last_registration >= self.cfg.start_grace_s)
+            if ready:
+                self._start_round(1, 0)
+        elif self.phase == "collecting":
+            got = len(self.updates)
+            if got >= self.quorum_needed() and self.quorum_at is None:
+                self.quorum_at = now
+            close = (got == len(self.selected)
+                     or (self.quorum_at is not None
+                         and now >= self.quorum_at + self.cfg.straggler_grace_s)
+                     or (now >= self.deadline and got >= self.quorum_needed()))
+            if close:
+                await self._aggregate()
+            elif now >= self.deadline:
+                log.warning("round %d attempt %d: quorum missed (%d/%d) - resampling", self.round,
+                            self.attempt, got, self.quorum_needed())
+                if self.attempt + 1 >= self.cfg.max_attempts:
+                    raise RuntimeError(f"round {self.round}: quorum never reached")
+                self._start_round(self.round, self.attempt + 1)
+        elif self.phase == "eval":
+            got = len(self.evals.get(self.global_version, {}))
+            if got >= len(self.selected) or (now >= self.deadline and got > 0):
+                self._finish()
+
+    async def _aggregate(self) -> None:
+        self.phase = "aggregating"
+        r = self.round
+        ids = sorted(self.updates)
+        ups = [self.updates[i] for i in ids]
+        n_samples = [u.n_samples for u in ups]
+        t0 = time.perf_counter()
+        if self.cfg.mode == "fhe":
+            new_global = await asyncio.to_thread(self.aggregator.aggregate,
+                                                 [u.payload for u in ups], n_samples)
+        else:
+            new_global = await asyncio.to_thread(self.aggregator.aggregate,
+                                                 [u.payload for u in ups], n_samples)
+        agg_s = time.perf_counter() - t0
+        self.global_payload, self.global_version = new_global, r
+
+        tot = float(sum(n_samples))
+        prev = self.evals.get(r - 1, {})
+        ev_n = sum(e["n"] for e in prev.values())
+        dropped = [n for n in self.selected if n not in self.updates]
+        by_class: dict[str, int] = {}
+        for n in dropped:
+            c = self.nodes[n].device_class
+            by_class[c] = by_class.get(c, 0) + 1
+        entry = {
+            "round": r, "attempt": self.attempt, "selected": len(self.selected),
+            "received": len(ids), "dropped": len(dropped), "dropped_by_class": by_class,
+            "n_samples": int(tot),
+            "train_loss": float(sum(u.train_loss * u.n_samples for u in ups) / tot),
+            "bytes_in": sum(u.nbytes for u in ups), "aggregate_s": agg_s,
+            "wall_s": time.monotonic() - self.round_started,
+            "eval_of_version": r - 1,
+            "eval_acc": (sum(e["acc"] * e["n"] for e in prev.values()) / ev_n) if ev_n else None,
+            "eval_loss": (sum(e["loss"] * e["n"] for e in prev.values()) / ev_n) if ev_n else None,
+            "eval_nodes": len(prev),
+        }
+        self._log_history(entry)
+        self.updates = {}
+        if r < self.cfg.rounds:
+            self._start_round(r + 1, 0)
+        else:
+            self._start_eval()
+
+    def _finish(self) -> None:
+        v = self.global_version
+        ev = self.evals.get(v, {})
+        n = sum(e["n"] for e in ev.values())
+        entry = {
+            "round": self.cfg.rounds + 1, "eval_of_version": v, "eval_nodes": len(ev),
+            "eval_acc": (sum(e["acc"] * e["n"] for e in ev.values()) / n) if n else None,
+            "eval_loss": (sum(e["loss"] * e["n"] for e in ev.values()) / n) if n else None,
+        }
+        self._log_history(entry)
+        self.phase = "finished"
+        self.finished_at = time.monotonic()
+        summary = {
+            "mode": self.cfg.mode, "rounds": self.cfg.rounds, "nodes": len(self.nodes),
+            "final_global_acc": entry["eval_acc"], "final_global_loss": entry["eval_loss"],
+            "bytes_in_total": self.bytes_in_total, "bytes_out_total": self.bytes_out_total,
+            "model_params": self.n_params,
+        }
+        (self.out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+        log.info("finished: final federated accuracy %s", entry["eval_acc"])
+
+    def _log_history(self, entry: dict) -> None:
+        self.history.append(entry)
+        with open(self.out_dir / "history.jsonl", "a") as f:
+            f.write(json.dumps(entry) + "\n")
+        acc = entry.get("eval_acc")
+        log.info("round %s done: %s", entry["round"],
+                 f"global v{entry['eval_of_version']} acc={acc:.4f}" if acc is not None
+                 else "no eval yet")
+
+    # ------------------------------------------------------------------------- node-facing
+    def status(self, node_id: str) -> dict:
+        return {
+            "phase": self.phase, "round": self.round, "attempt": self.attempt,
+            "selected": node_id in self.selected and self.phase in ("collecting", "eval"),
+            "already_submitted": node_id in self.updates,
+            "total_rounds": self.cfg.rounds, "model_version": self.global_version,
+            "seconds_left": max(0.0, self.deadline - time.monotonic()),
+        }
+
+    def current_global(self) -> tuple[int, list[bytes] | None]:
+        if self.global_payload is None:
+            return 0, None
+        if self.cfg.mode == "plain":
+            return self.global_version, [np.asarray(self.global_payload, np.float64).tobytes()]
+        return self.global_version, list(self.global_payload)
+
+    def _decode_payload(self, chunks: list[bytes]) -> list[bytes] | np.ndarray:
+        if self.cfg.mode == "plain":
+            if len(chunks) != 1 or len(chunks[0]) != self.n_params * 8:
+                raise Reject(422, "plain update must be one float64 vector of the model size")
+            arr = np.frombuffer(chunks[0], dtype=np.float64).copy()
+            if not np.all(np.isfinite(arr)):
+                raise Reject(422, "non-finite weights")
+            return arr
+        try:
+            ckks.validate_ciphertext_chunks(self.pub_ctx, chunks, self.n_params, self.slots)
+        except ckks.CryptoError as exc:
+            raise Reject(422, str(exc)) from exc
+        return chunks
+
+    def _check_open(self, node_id: str, round_id: int, attempt: int, phase: str) -> None:
+        if self.phase != phase or round_id != self.round or attempt != self.attempt:
+            raise Reject(409, f"not accepting {phase} for round {round_id}/{attempt} "
+                              f"(server: {self.phase} {self.round}/{self.attempt})")
+        if node_id not in self.selected:
+            raise Reject(403, "node was not selected for this round")
+
+    async def submit_update(self, node: NodeInfo, round_id: int, attempt: int, signature: str,
+                            body: bytes, meta: dict, chunks: list[bytes]) -> None:
+        self._check_open(node.node_id, round_id, attempt, "collecting")
+        if node.node_id in self.updates:
+            raise Reject(409, "duplicate update")
+        if not security.verify_update(node.token, node.node_id, round_id, attempt, body,
+                                      signature):
+            raise Reject(401, "bad update signature")
+        n_samples = int(meta.get("n_samples", 0))
+        if not (0 < n_samples <= 10_000_000):
+            raise Reject(422, "invalid n_samples")
+        payload = await asyncio.to_thread(self._decode_payload, chunks)
+        # state may have changed while validating
+        self._check_open(node.node_id, round_id, attempt, "collecting")
+        if node.node_id in self.updates:
+            raise Reject(409, "duplicate update")
+        self.updates[node.node_id] = Update(n_samples, payload, float(meta.get("train_loss", 0.0)),
+                                            len(body), time.monotonic())
+        self.bytes_in_total += len(body)
+        ev = meta.get("eval_prev_global")
+        if ev and round_id - 1 >= 0:
+            self._store_eval(round_id - 1, node.node_id, ev)
+
+    def submit_eval(self, node: NodeInfo, round_id: int, attempt: int, ev: dict) -> None:
+        self._check_open(node.node_id, round_id, attempt, "eval")
+        self._store_eval(self.global_version, node.node_id, ev)
+
+    def _store_eval(self, version: int, node_id: str, ev: dict) -> None:
+        try:
+            rec = {"loss": float(ev["loss"]), "acc": float(ev["acc"]), "n": int(ev["n"])}
+        except (KeyError, TypeError, ValueError) as exc:
+            raise Reject(422, "bad eval payload") from exc
+        if not (0.0 <= rec["acc"] <= 1.0) or rec["n"] <= 0 or not math.isfinite(rec["loss"]):
+            raise Reject(422, "eval values out of range")
+        self.evals.setdefault(version, {})[node_id] = rec
+
+    def snapshot(self) -> dict:
+        by_class: dict[str, int] = {}
+        for n in self.nodes.values():
+            by_class[n.device_class] = by_class.get(n.device_class, 0) + 1
+        return {"phase": self.phase, "round": self.round, "mode": self.cfg.mode,
+                "registered": len(self.nodes), "by_class": by_class,
+                "model_version": self.global_version, "history": self.history,
+                "bytes_in_total": self.bytes_in_total, "bytes_out_total": self.bytes_out_total}
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/server/main.py
+# ============================================================================
+"""Aggregator entrypoint:  python -m swarm.server.main   (configured via SWARM_* env vars)."""
+
+from __future__ import annotations
+
+import logging
+import os
+
+import uvicorn
+
+from swarm.config import ExperimentConfig
+from swarm.server.app import create_app
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    cfg = ExperimentConfig.from_env()
+    app = create_app(
+        cfg,
+        public_ctx_path=os.environ.get("SWARM_PUBLIC_CTX"),
+        out_dir=os.environ.get("SWARM_OUT_DIR", "runs/latest"),
+        enroll_secret=os.environ.get("SWARM_ENROLL_SECRET", "dev-enroll-secret-change-me"),
+        exit_when_done=os.environ.get("SWARM_EXIT_WHEN_DONE", "0") == "1",
+    )
+    server = uvicorn.Server(uvicorn.Config(app, host=os.environ.get("SWARM_HOST", "0.0.0.0"),
+                                           port=int(os.environ.get("SWARM_PORT", "8080")),
+                                           log_level="warning"))
+    app.state.uvicorn_server = server
+    server.run()
+
+
+if __name__ == "__main__":
+    main()
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/sim/__init__.py
+# ============================================================================
+# (empty file / package marker)
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/sim/engine.py
+# ============================================================================
+"""In-process swarm simulator (no network, no Docker).
+
+Runs the *same* learning, selection, dropout and aggregation code as the networked system, so
+results here (plain vs. encrypted, FedAvg vs. FedProx, IID vs. non-IID) carry over to the
+Docker swarm. Because everything lives in one process this class may decrypt the aggregated
+model to score it on a global test set - a privilege the real aggregator never has.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from swarm.config import ExperimentConfig
+from swarm.crypto import ckks
+from swarm.fl.aggregation import EncryptedAggregator, PlainAggregator
+from swarm.fl.selection import dropout_draw, select_participants
+from swarm.models.mlp import MLP
+from swarm.node.trainer import LocalTrainer, Shard
+from swarm.profiles import DEVICE_PROFILES
+
+
+@dataclass
+class SimResult:
+    mode: str
+    history: list[dict]
+    final_acc: float
+    final_loss: float
+    global_weights: list[np.ndarray] = field(default_factory=list)  # per version, if kept
+
+    def to_dict(self) -> dict:
+        return {"mode": self.mode, "final_acc": self.final_acc, "final_loss": self.final_loss,
+                "history": self.history}
+
+
+def load_swarm(shards_dir: str | Path) -> tuple[dict, dict[str, Shard], tuple[np.ndarray, np.ndarray]]:
+    d = Path(shards_dir)
+    manifest = json.loads((d / "manifest.json").read_text())
+    shards = {n["node_id"]: Shard.load(d / f"{n['node_id']}.npz") for n in manifest["nodes"]}
+    t = np.load(d / "global_test.npz")
+    return manifest, shards, (t["x"].astype(np.float64), t["y"].astype(np.int64))
+
+
+def run_simulation(shards_dir: str | Path, cfg: ExperimentConfig, *, mode: str | None = None,
+                   dropouts: bool = True, keep_weights: bool = False,
+                   verbose: bool = False) -> SimResult:
+    mode = mode or cfg.mode
+    manifest, shards, (xt, yt) = load_swarm(shards_dir)
+    cfg.input_dim, cfg.num_classes = manifest["input_dim"], manifest["num_classes"]
+    classes = {n["node_id"]: n["device_class"] for n in manifest["nodes"]}
+    trainers = {nid: LocalTrainer(nid, sh, cfg) for nid, sh in shards.items()}
+    node_ids = sorted(trainers)
+
+    scorer = MLP(cfg.dims, seed=cfg.model_seed)
+    global_w = scorer.get_flat()
+    versions = [global_w.copy()] if keep_weights else []
+
+    secret_ctx = codec = enc_agg = None
+    if mode == "fhe":
+        secret_ctx = ckks.new_secret_context(cfg.poly_modulus_degree, cfg.coeff_mod_bit_sizes,
+                                             cfg.scale_bits)
+        pub = ckks.load_context(ckks.export_public(secret_ctx), require_secret=False)
+        enc_agg = EncryptedAggregator(pub)
+        codec = ckks.CKKSCodec(secret_ctx, scorer.n_params, cfg.poly_modulus_degree)
+    plain_agg = PlainAggregator()
+
+    def score(w):
+        scorer.set_flat(w)
+        return scorer.evaluate(xt, yt)
+
+    loss0, acc0 = score(global_w)
+    history = [{"round": 0, "test_acc": acc0, "test_loss": loss0}]
+    for r in range(1, cfg.rounds + 1):
+        t_round = time.perf_counter()
+        attempt, got = 0, []
+        while True:
+            selected = select_participants(node_ids, cfg.participation, cfg.min_selected,
+                                           cfg.selection_seed, r, attempt)
+            got = [n for n in selected if not (dropouts and dropout_draw(
+                trainers[n].crc, r, attempt, DEVICE_PROFILES[classes[n]].dropout_p))]
+            if len(got) >= max(1, math.ceil(cfg.quorum * len(selected))):
+                break
+            attempt += 1
+            if attempt >= cfg.max_attempts:
+                raise RuntimeError(f"round {r}: quorum never reached")
+        dropped = [n for n in selected if n not in got]
+
+        local_w, n_samples, train_losses = [], [], []
+        for nid in got:
+            tr = trainers[nid]
+            tr.set_global(global_w)
+            w, loss = tr.train(r)
+            local_w.append(w)
+            n_samples.append(tr.n_train)
+            train_losses.append(loss)
+
+        info: dict = {}
+        if mode == "fhe":
+            t0 = time.perf_counter()
+            uploads = [codec.encrypt(w) for w in local_w]
+            info["encrypt_s_per_node"] = (time.perf_counter() - t0) / len(uploads)
+            info["upload_bytes_per_node"] = sum(len(c) for c in uploads[0])
+            t0 = time.perf_counter()
+            agg_ct = enc_agg.aggregate(uploads, n_samples)
+            info["aggregate_s"] = time.perf_counter() - t0
+            t0 = time.perf_counter()
+            global_w = codec.decrypt(agg_ct)
+            info["decrypt_s"] = time.perf_counter() - t0
+        else:
+            t0 = time.perf_counter()
+            global_w = plain_agg.aggregate(local_w, n_samples)
+            info["aggregate_s"] = time.perf_counter() - t0
+            info["upload_bytes_per_node"] = global_w.nbytes
+        if keep_weights:
+            versions.append(global_w.copy())
+        loss, acc = score(global_w)
+        by_class: dict[str, int] = {}
+        for n in dropped:
+            by_class[classes[n]] = by_class.get(classes[n], 0) + 1
+        tot = float(sum(n_samples))
+        history.append({
+            "round": r, "attempt": attempt, "selected": len(selected), "received": len(got),
+            "dropped": len(dropped), "dropped_by_class": by_class,
+            "train_loss": float(np.dot(train_losses, n_samples) / tot),
+            "test_acc": acc, "test_loss": loss, "wall_s": time.perf_counter() - t_round, **info,
+        })
+        if verbose:
+            print(f"[{mode:5}] round {r:3d}  recv {len(got):3d}/{len(selected):3d}  "
+                  f"train_loss {history[-1]['train_loss']:.3f}  test_acc {acc:.4f}")
+    return SimResult(mode, history, history[-1]["test_acc"], history[-1]["test_loss"], versions)
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/sim/local_network.py
+# ============================================================================
+"""Run the REAL aggregator + N edge-node processes on localhost (no Docker needed).
+
+    python -m swarm.sim.local_network --shards data/shards --nodes 12 --rounds 5 --mode fhe
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def run_local_network(shards: Path, nodes: int, rounds: int, mode: str, out: Path, *,
+                      participation: float = 0.5, time_scale: float = 0.02, timeout_s: float = 300,
+                      extra_env: dict | None = None, emulate: bool = True) -> dict:
+    manifest = json.loads((shards / "manifest.json").read_text())
+    out.mkdir(parents=True, exist_ok=True)
+    port = _free_port()
+    env = {**os.environ, "SWARM_MODE": mode, "SWARM_ROUNDS": str(rounds),
+           "SWARM_PARTICIPATION": str(participation), "SWARM_EXPECTED_NODES": str(nodes),
+           "SWARM_INPUT_DIM": str(manifest["input_dim"]),
+           "SWARM_NUM_CLASSES": str(manifest["num_classes"]),
+           "SWARM_ROUND_TIMEOUT_S": "60", "SWARM_STRAGGLER_GRACE_S": "1.5",
+           "SWARM_MIN_NODES": "2", "SWARM_MIN_SELECTED": "2", "SWARM_PORT": str(port),
+           "SWARM_HOST": "127.0.0.1", "SWARM_OUT_DIR": str(out / "aggregator"),
+           "SWARM_EXIT_WHEN_DONE": "1", "SWARM_TIME_SCALE": str(time_scale),
+           "SWARM_POLL_S": "0.3", "SWARM_EMULATE": "1" if emulate else "0",
+           **(extra_env or {})}
+    if mode == "fhe":
+        keys = out / "keys"
+        subprocess.run([sys.executable, "-m", "swarm.crypto.keygen", "--public",
+                        str(keys / "public.ctx"), "--secret", str(keys / "secret.ctx")],
+                       check=True, env=env)
+        env["SWARM_PUBLIC_CTX"] = str(keys / "public.ctx")
+        env["SWARM_SECRET_CTX"] = str(keys / "secret.ctx")  # only passed to nodes below
+    server_env = {k: v for k, v in env.items() if k != "SWARM_SECRET_CTX"}  # aggregator: no sk
+    logs = out / "logs"
+    logs.mkdir(exist_ok=True)
+    procs: list[subprocess.Popen] = []
+    server = subprocess.Popen([sys.executable, "-m", "swarm.server.main"], env=server_env,
+                              stdout=open(logs / "aggregator.log", "w"), stderr=subprocess.STDOUT)
+    try:
+        time.sleep(1.0)
+        for n in manifest["nodes"][:nodes]:
+            nenv = {**env, "SWARM_NODE_ID": n["node_id"], "SWARM_DEVICE_CLASS": n["device_class"],
+                    "SWARM_SHARD": str(shards / f"{n['node_id']}.npz"),
+                    "SWARM_SERVER_URL": f"http://127.0.0.1:{port}"}
+            procs.append(subprocess.Popen([sys.executable, "-m", "swarm.node.client"], env=nenv,
+                                          stdout=open(logs / f"{n['node_id']}.log", "w"),
+                                          stderr=subprocess.STDOUT))
+        t0 = time.time()
+        while server.poll() is None:
+            if time.time() - t0 > timeout_s:
+                raise TimeoutError(f"swarm did not finish within {timeout_s}s; see {logs}")
+            time.sleep(0.5)
+        if server.returncode != 0:
+            raise RuntimeError(f"aggregator exited with {server.returncode}; see {logs}")
+        for p in procs:
+            try:
+                p.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                p.kill()
+    finally:
+        for p in [server, *procs]:
+            if p.poll() is None:
+                p.terminate()
+    summary = json.loads((out / "aggregator" / "summary.json").read_text())
+    summary["history"] = [json.loads(line) for line in
+                          (out / "aggregator" / "history.jsonl").read_text().splitlines()]
+    return summary
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--shards", default="data/shards")
+    ap.add_argument("--nodes", type=int, default=12)
+    ap.add_argument("--rounds", type=int, default=5)
+    ap.add_argument("--mode", choices=["plain", "fhe"], default="fhe")
+    ap.add_argument("--participation", type=float, default=0.5)
+    ap.add_argument("--out", default="runs/local_network")
+    a = ap.parse_args()
+    s = run_local_network(Path(a.shards), a.nodes, a.rounds, a.mode, Path(a.out),
+                          participation=a.participation)
+    print(json.dumps({k: v for k, v in s.items() if k != "history"}, indent=2))
+    for h in s["history"]:
+        if h.get("eval_acc") is not None:
+            print(f"global v{h['eval_of_version']:<3} federated acc = {h['eval_acc']:.4f}")
+
+
+if __name__ == "__main__":
+    main()
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/sim/run.py
+# ============================================================================
+"""CLI: python -m swarm.sim.run --shards data/shards --mode both --rounds 20"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+from swarm.config import ExperimentConfig
+from swarm.sim.engine import run_simulation
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--shards", default="data/shards")
+    ap.add_argument("--mode", choices=["plain", "fhe", "both"], default="both")
+    ap.add_argument("--rounds", type=int, default=15)
+    ap.add_argument("--participation", type=float, default=0.3)
+    ap.add_argument("--local-epochs", type=int, default=2)
+    ap.add_argument("--lr", type=float, default=0.05)
+    ap.add_argument("--prox-mu", type=float, default=0.0)
+    ap.add_argument("--no-dropouts", action="store_true")
+    ap.add_argument("--out", default="runs/sim")
+    a = ap.parse_args()
+
+    modes = ["plain", "fhe"] if a.mode == "both" else [a.mode]
+    results = {}
+    for m in modes:
+        cfg = ExperimentConfig(mode=m, rounds=a.rounds, participation=a.participation,
+                               local_epochs=a.local_epochs, lr=a.lr, prox_mu=a.prox_mu)
+        results[m] = run_simulation(a.shards, cfg, dropouts=not a.no_dropouts, verbose=True)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "sim_results.json").write_text(json.dumps({k: v.to_dict() for k, v in results.items()},
+                                                     indent=2))
+    if len(results) == 2:
+        d = abs(results["plain"].final_acc - results["fhe"].final_acc)
+        print(f"\nfinal test acc  plain={results['plain'].final_acc:.4f}  "
+              f"fhe={results['fhe'].final_acc:.4f}  |diff|={d:.5f}")
+    try:
+        _plot(results, out / "convergence.png")
+    except Exception as exc:
+        print(f"[sim] plot skipped: {exc}")
+
+
+def _plot(results, path):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, ax = plt.subplots(figsize=(7, 4))
+    for m, res in results.items():
+        ax.plot([h["round"] for h in res.history], [h["test_acc"] for h in res.history],
+                marker="o", ms=3, label=m)
+    ax.set_xlabel("communication round")
+    ax.set_ylabel("global test accuracy")
+    ax.set_title("FedAvg convergence on non-IID swarm")
+    ax.grid(alpha=0.3)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(path, dpi=130)
+
+
+if __name__ == "__main__":
+    main()
+
+# ============================================================================
+# FILE: swarmshield-week1-2/swarm/wire.py
+# ============================================================================
+"""Tiny length-prefixed binary framing: [u32 count][u32 len, bytes]*  (no base64 overhead)."""
+
+from __future__ import annotations
+
+import struct
+
+
+def pack(parts: list[bytes]) -> bytes:
+    out = [struct.pack(">I", len(parts))]
+    for p in parts:
+        out.append(struct.pack(">I", len(p)))
+        out.append(p)
+    return b"".join(out)
+
+
+def unpack(data: bytes, max_parts: int = 4096) -> list[bytes]:
+    try:
+        (n,) = struct.unpack_from(">I", data, 0)
+        if n > max_parts:
+            raise ValueError("too many parts")
+        pos, parts = 4, []
+        for _ in range(n):
+            (ln,) = struct.unpack_from(">I", data, pos)
+            pos += 4
+            if pos + ln > len(data):
+                raise ValueError("truncated frame")
+            parts.append(data[pos:pos + ln])
+            pos += ln
+        if pos != len(data):
+            raise ValueError("trailing bytes")
+        return parts
+    except struct.error as exc:
+        raise ValueError(f"malformed frame: {exc}") from exc
+
+# ============================================================================
+# FILE: swarmshield-week1-2/scripts/check_commit_msg.py
+# ============================================================================
+#!/usr/bin/env python3
+"""Commit-message policy (used by the commit-msg hook AND by CI over a PR's commit range).
+
+Format:   type(scope): subject
+  type   feat fix docs test refactor perf build ci chore revert
+  scope  data model fl crypto server node sim docker ci docs security deps repo
+  rules  subject 5-72 chars, starts lowercase, no trailing period, blank line before body
+
+Cryptography rule: any commit that touches swarm/crypto/ (or tests/test_crypto.py) MUST use
+scope `crypto`, so cryptographic changes are always visible in history and in review filters.
+
+    check_commit_msg.py .git/COMMIT_EDITMSG            # hook mode (also inspects staged files)
+    check_commit_msg.py --range origin/main..HEAD      # CI mode (inspects each commit's files)
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+import sys
+
+TYPES = "feat|fix|docs|test|refactor|perf|build|ci|chore|revert"
+SCOPES = {"data", "model", "fl", "crypto", "server", "node", "sim", "docker", "ci", "docs",
+          "security", "deps", "repo"}
+PATTERN = re.compile(rf"^(?P<type>{TYPES})\((?P<scope>[a-z-]+)\): (?P<subject>.+)$")
+CRYPTO_PATHS = ("swarm/crypto/", "tests/test_crypto.py")
+
+
+def check_message(msg: str, files: list[str] | None = None) -> list[str]:
+    lines = [ln for ln in msg.splitlines() if not ln.startswith("#")]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    if not lines:
+        return ["empty commit message"]
+    head = lines[0]
+    if head.startswith(("Merge ", "Revert \"")):
+        return []
+    errors: list[str] = []
+    m = PATTERN.match(head)
+    if not m:
+        return [f"header must look like 'type(scope): subject' with type in [{TYPES}]; got: {head!r}"]
+    if m["scope"] not in SCOPES:
+        errors.append(f"unknown scope {m['scope']!r}; allowed: {sorted(SCOPES)}")
+    subj = m["subject"]
+    if not 5 <= len(subj) <= 72:
+        errors.append(f"subject must be 5-72 characters (is {len(subj)})")
+    if subj[0].isupper():
+        errors.append("subject must start lowercase")
+    if subj.endswith("."):
+        errors.append("subject must not end with a period")
+    if len(lines) > 1 and lines[1].strip():
+        errors.append("leave a blank line between header and body")
+    if files and any(f.startswith(CRYPTO_PATHS) for f in files) and m["scope"] != "crypto":
+        errors.append("this commit touches cryptographic code, so its scope must be `crypto`")
+    return errors
+
+
+def _git(*args: str) -> str:
+    return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("msgfile", nargs="?")
+    ap.add_argument("--range")
+    a = ap.parse_args()
+    bad = 0
+    if a.range:
+        for sha in _git("rev-list", "--no-merges", a.range).split():
+            msg = _git("log", "-1", "--format=%B", sha)
+            files = _git("diff-tree", "--no-commit-id", "--name-only", "-r", sha).split()
+            errs = check_message(msg, files)
+            if errs:
+                bad += 1
+                print(f"commit {sha[:8]}: {msg.splitlines()[0]!r}")
+                print("\n".join(f"  - {e}" for e in errs))
+    elif a.msgfile:
+        msg = open(a.msgfile, encoding="utf-8").read()
+        try:
+            files = _git("diff", "--cached", "--name-only").split()
+        except subprocess.CalledProcessError:
+            files = []
+        errs = check_message(msg, files)
+        if errs:
+            bad = 1
+            print("Commit rejected by policy (see docs/GIT_WORKFLOW.md):")
+            print("\n".join(f"  - {e}" for e in errs))
+    else:
+        ap.error("give a message file or --range")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+# ============================================================================
+# FILE: swarmshield-week1-2/scripts/commit_streak.py
+# ============================================================================
+#!/usr/bin/env python3
+"""Daily-commit audit. The programme evaluates you on daily commits, so check them yourself.
+
+    python scripts/commit_streak.py --start 2026-11-20 --days 14
+    python scripts/commit_streak.py --start 2026-11-20 --days 14 --skip-weekends
+
+Prints one line per calendar day with the number of commits, and exits 1 if any day up to today
+has none. Reads `git log` only - it reports the truth, it cannot and should not alter history.
+"""
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+from collections import Counter
+from datetime import date, timedelta
+
+
+def commit_days(since: date, until: date, author: str | None = None) -> Counter:
+    cmd = ["git", "log", "--all", f"--since={since.isoformat()} 00:00",
+           f"--until={until.isoformat()} 23:59:59", "--format=%ad", "--date=short"]
+    if author:
+        cmd.append(f"--author={author}")
+    out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout.split()
+    return Counter(out)
+
+
+def audit(start: date, days: int, today: date, counts: Counter, skip_weekends: bool) -> list[tuple]:
+    rows = []
+    for i in range(days):
+        d = start + timedelta(days=i)
+        if d > today:
+            break
+        skipped = skip_weekends and d.weekday() >= 5
+        rows.append((d, counts.get(d.isoformat(), 0), skipped))
+    return rows
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--start", required=True, help="first project day, YYYY-MM-DD")
+    ap.add_argument("--days", type=int, default=14)
+    ap.add_argument("--author")
+    ap.add_argument("--skip-weekends", action="store_true")
+    a = ap.parse_args()
+    start = date.fromisoformat(a.start)
+    today = date.today()
+    counts = commit_days(start, start + timedelta(days=a.days), a.author)
+    missing = 0
+    for d, n, skipped in audit(start, a.days, today, counts, a.skip_weekends):
+        flag = "weekend" if skipped else ("ok" if n else "MISSING")
+        missing += (flag == "MISSING")
+        print(f"{d} {d.strftime('%a')}  {n:3d} commit(s)  {flag}")
+    print(f"\n{missing} day(s) without a commit")
+    return 1 if missing else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+# ============================================================================
+# FILE: swarmshield-week1-2/scripts/gen_compose.py
+# ============================================================================
+#!/usr/bin/env python3
+"""Generate docker-compose.yml for an N-node swarm straight from the shard manifest.
+
+    python scripts/gen_compose.py --shards data/shards --mode fhe --out docker-compose.yml
+
+What makes this a *swarm* and not N copies of one container:
+  * every node gets its own device class -> its own CPU / memory ceiling (phone, iot, gateway)
+  * every node mounts exactly ONE shard file, read-only (no node can read another's data)
+  * nodes run read-only, non-root, with all Linux capabilities dropped and a PID limit
+  * the aggregator mounts only the PUBLIC key volume; nodes mount only the SECRET one
+  * the node's device class + its manifest row are the single source of truth for behaviour
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from swarm.profiles import DEVICE_PROFILES  # noqa: E402
+
+
+def render(manifest: dict, shards_dir: str, mode: str, rounds: int, participation: float,
+           time_scale: float, port: int) -> str:
+    n = manifest["n_nodes"]
+    env_common = {
+        "SWARM_MODE": mode, "SWARM_ROUNDS": rounds, "SWARM_PARTICIPATION": participation,
+        "SWARM_INPUT_DIM": manifest["input_dim"], "SWARM_NUM_CLASSES": manifest["num_classes"],
+        "SWARM_ENROLL_SECRET": "${SWARM_ENROLL_SECRET:-dev-enroll-secret-change-me}",
+    }
+    L = ["# GENERATED by scripts/gen_compose.py - do not edit by hand; regenerate instead.",
+         f"# {n} edge nodes | mode={mode} | dataset={manifest['dataset']} | "
+         f"non-IID score={manifest['heterogeneity']['noniid_score']:.3f}",
+         "name: swarmshield", "", "x-node-hardening: &hardening",
+         "  read_only: true", "  user: \"10001:10001\"", "  cap_drop: [ALL]",
+         "  security_opt: [\"no-new-privileges:true\"]", "  pids_limit: 64",
+         "  tmpfs: [/tmp]", "  restart: \"no\"", "  networks: [swarm]", "",
+         "services:"]
+    if mode == "fhe":
+        L += ["  keygen:",
+              "    build: .", "    image: swarmshield:latest",
+              "    command: python -m swarm.crypto.keygen --public /keys-public/public.ctx "
+              "--secret /keys-secret/secret.ctx",
+              "    user: \"0:0\"", "    environment:", "      SWARM_KEYS_WORLD_READABLE: \"1\"",
+              "    volumes:", "      - keys_public:/keys-public", "      - keys_secret:/keys-secret",
+              "    networks: [swarm]", ""]
+    L += ["  aggregator:", "    build: .", "    image: swarmshield:latest",
+          "    command: python -m swarm.server.main", "    environment:"]
+    for k, v in {**env_common, "SWARM_EXPECTED_NODES": n, "SWARM_PORT": 8080,
+                 "SWARM_OUT_DIR": "/runs/latest", "SWARM_EXIT_WHEN_DONE": 1,
+                 **({"SWARM_PUBLIC_CTX": "/keys/public.ctx"} if mode == "fhe" else {})}.items():
+        L.append(f"      {k}: \"{v}\"")
+    L += ["    volumes:", "      - ./runs:/runs"]
+    if mode == "fhe":
+        L += ["      - keys_public:/keys:ro"]          # PUBLIC key volume only
+    L += ["    ports:", f"      - \"{port}:8080\"", "    user: \"10001:10001\"",
+          "    cap_drop: [ALL]", "    security_opt: [\"no-new-privileges:true\"]",
+          "    networks: [swarm]",
+          "    healthcheck:",
+          "      test: [\"CMD\", \"python\", \"-c\", \"import urllib.request as u; "
+          "u.urlopen('http://localhost:8080/healthz')\"]",
+          "      interval: 3s", "      timeout: 3s", "      retries: 20"]
+    if mode == "fhe":
+        L += ["    depends_on:", "      keygen: {condition: service_completed_successfully}"]
+    L.append("")
+
+    for node in manifest["nodes"]:
+        p = DEVICE_PROFILES[node["device_class"]]
+        nid = node["node_id"]
+        L += [f"  {nid}:", "    build: .", "    image: swarmshield:latest",
+              "    command: python -m swarm.node.client", "    <<: *hardening",
+              f"    cpus: {p.cpus}", f"    mem_limit: {p.mem_mb}m", "    environment:"]
+        env = {**env_common, "SWARM_NODE_ID": nid, "SWARM_DEVICE_CLASS": node["device_class"],
+               "SWARM_SHARD": "/data/shard.npz", "SWARM_SERVER_URL": "http://aggregator:8080",
+               "SWARM_TIME_SCALE": time_scale,
+               **({"SWARM_SECRET_CTX": "/keys/secret.ctx"} if mode == "fhe" else {})}
+        L += [f"      {k}: \"{v}\"" for k, v in env.items() if k not in
+              ("SWARM_ROUNDS", "SWARM_PARTICIPATION", "SWARM_MODE", "SWARM_INPUT_DIM",
+               "SWARM_NUM_CLASSES")]
+        L += ["    volumes:", f"      - ./{shards_dir}/{nid}.npz:/data/shard.npz:ro"]
+        if mode == "fhe":
+            L += ["      - keys_secret:/keys:ro"]      # SECRET key volume: nodes only
+        L += ["    depends_on:", "      aggregator: {condition: service_healthy}", ""]
+
+    L += ["networks:", "  swarm: {}", ""]
+    if mode == "fhe":
+        L += ["volumes:", "  keys_public: {}", "  keys_secret: {}", ""]
+    return "\n".join(L)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--shards", default="data/shards")
+    ap.add_argument("--mode", choices=["plain", "fhe"], default="fhe")
+    ap.add_argument("--rounds", type=int, default=15)
+    ap.add_argument("--participation", type=float, default=0.3)
+    ap.add_argument("--time-scale", type=float, default=0.1,
+                    help="multiplier on emulated compute/network delays (1.0 = full realism)")
+    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--out", default="docker-compose.yml")
+    a = ap.parse_args()
+    manifest = json.loads((Path(a.shards) / "manifest.json").read_text())
+    Path(a.out).write_text(render(manifest, a.shards, a.mode, a.rounds, a.participation,
+                                  a.time_scale, a.port))
+    print(f"wrote {a.out}: {manifest['n_nodes']} nodes, mode={a.mode}")
+
+
+if __name__ == "__main__":
+    main()
+
+# ============================================================================
+# FILE: swarmshield-week1-2/scripts/install_hooks.sh
+# ============================================================================
+#!/bin/sh
+set -e
+git config core.hooksPath .githooks
+chmod +x .githooks/*
+echo "Git hooks enabled (commit-msg policy + pre-push checks)."
+
+# ============================================================================
+# FILE: swarmshield-week1-2/scripts/validate_encrypted_aggregation.py
+# ============================================================================
+#!/usr/bin/env python3
+"""Run the full encrypted-aggregation validation and write reports/*.json|md.
+
+    python scripts/validate_encrypted_aggregation.py            # full
+    python scripts/validate_encrypted_aggregation.py --quick    # CI-speed
+Exit code 1 if any check fails (used as the CI crypto gate).
+"""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from swarm.crypto.validation import run_all, to_markdown  # noqa: E402
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--out", default="reports")
+    a = ap.parse_args()
+    report = run_all(quick=a.quick)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "encrypted_aggregation_validation.json").write_text(json.dumps(report, indent=2))
+    (out / "encrypted_aggregation_validation.md").write_text(to_markdown(report))
+    for c in report["checks"]:
+        print(f"[{'PASS' if c['passed'] else 'FAIL'}] {c['name']}")
+    print("OVERALL:", "PASS" if report["passed"] else "FAIL")
+    return 0 if report["passed"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+# ============================================================================
+# FILE: swarmshield-week1-2/tests/conftest.py
+# ============================================================================
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+
+@pytest.fixture(scope="session")
+def shards(tmp_path_factory):
+    from swarm.data.prepare import prepare
+
+    d = tmp_path_factory.mktemp("shards")
+    prepare(d, dataset="synthetic", n_samples=4000, nodes=12, alpha=0.3, seed=5, min_size=40)
+    return d
+
+# ============================================================================
+# FILE: swarmshield-week1-2/tests/test_crypto.py
+# ============================================================================
+"""Crypto-critical tests. Changes under swarm/crypto/ must keep these green (CI crypto gate)."""
+
+import numpy as np
+import pytest
+
+from swarm.crypto import ckks, validation
+from swarm.fl.aggregation import EncryptedAggregator, PlainAggregator, fedavg_weights
+
+
+@pytest.fixture(scope="module")
+def keys():
+    sk = ckks.new_secret_context()
+    return sk, ckks.load_context(ckks.export_public(sk), require_secret=False)
+
+
+def test_roundtrip_multi_chunk(keys):
+    sk, _ = keys
+    codec = ckks.CKKSCodec(sk, 9000)
+    assert codec.n_chunks == 3
+    w = np.random.default_rng(0).normal(size=9000)
+    assert np.max(np.abs(codec.decrypt(codec.encrypt(w)) - w)) < 1e-5
+
+
+def test_fedavg_weights_sum_to_one_exactly():
+    for ns in ([1, 2, 3], [7] * 13, [10**6, 1, 1]):
+        assert sum(fedavg_weights(ns)) == pytest.approx(1.0, abs=1e-15)
+    with pytest.raises(ValueError):
+        fedavg_weights([0, 0])
+
+
+def test_encrypted_fedavg_matches_plaintext(keys):
+    sk, pub = keys
+    rng = np.random.default_rng(1)
+    ws, ns = [rng.normal(size=4522) for _ in range(5)], [10, 200, 35, 70, 5]
+    codec = ckks.CKKSCodec(sk, 4522)
+    got = codec.decrypt(EncryptedAggregator(pub).aggregate([codec.encrypt(w) for w in ws], ns))
+    assert np.max(np.abs(got - PlainAggregator().aggregate(ws, ns))) < 1e-5
+
+
+def test_aggregator_cannot_hold_or_use_secret_key(keys):
+    sk, pub = keys
+    with pytest.raises(ckks.CryptoError):
+        ckks.load_context(ckks.export_secret(sk), require_secret=False)
+    with pytest.raises(ckks.CryptoError):
+        EncryptedAggregator(sk)
+    with pytest.raises(ckks.CryptoError):
+        ckks.load_context(ckks.export_public(sk), require_secret=True)
+    codec = ckks.CKKSCodec(sk, 10)
+    import tenseal as ts
+
+    with pytest.raises(ValueError):
+        ts.ckks_vector_from(pub, codec.encrypt(np.ones(10))[0]).decrypt()
+
+
+def test_aggregate_rejects_bad_inputs(keys):
+    sk, pub = keys
+    codec = ckks.CKKSCodec(sk, 20)
+    ct = codec.encrypt(np.ones(20))
+    with pytest.raises(ckks.CryptoError):
+        ckks.aggregate_weighted(pub, [ct, ct], [0.9, 0.2])      # weights != 1
+    with pytest.raises(ckks.CryptoError):
+        ckks.aggregate_weighted(pub, [], [])
+    with pytest.raises(ckks.CryptoError):
+        ckks.aggregate_weighted(pub, [ct, ct + ct], [0.5, 0.5])  # chunk count mismatch
+
+
+def test_ciphertext_validation_rejects_malformed(keys):
+    sk, pub = keys
+    codec = ckks.CKKSCodec(sk, 50)
+    good = codec.encrypt(np.ones(50))
+    ckks.validate_ciphertext_chunks(pub, good, 50, 4096)
+    for bad in ([b"junk"], good + good, [good[0][:100]]):
+        with pytest.raises(ckks.CryptoError):
+            ckks.validate_ciphertext_chunks(pub, bad, 50, 4096)
+    other = ckks.CKKSCodec(sk, 10).encrypt(np.ones(10))   # right format, wrong length
+    with pytest.raises(ckks.CryptoError):
+        ckks.validate_ciphertext_chunks(pub, other, 50, 4096)
+
+
+def test_validation_suite_quick():
+    assert validation.check_homomorphism(trials=4)["passed"]
+    assert validation.check_algebraic_laws()["passed"]
+    assert validation.check_blindness()["passed"]
+
+# ============================================================================
+# FILE: swarmshield-week1-2/tests/test_integration_network.py
+# ============================================================================
+import pytest
+
+from swarm.sim.local_network import run_local_network
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("mode", ["plain", "fhe"])
+def test_real_processes_train_over_http(shards, tmp_path, mode):
+    s = run_local_network(shards, nodes=8, rounds=3, mode=mode, out=tmp_path / mode,
+                          participation=0.75, timeout_s=240)
+    assert s["final_global_acc"] is not None and s["final_global_acc"] > 0.2
+    evals = [h["eval_acc"] for h in s["history"] if h.get("eval_acc") is not None]
+    assert evals[-1] > evals[0]
+    if mode == "fhe":
+        # every upload was ciphertext-sized (>> a plain float64 vector of the model)
+        assert s["bytes_in_total"] > 10 * s["model_params"] * 8
+
+# ============================================================================
+# FILE: swarmshield-week1-2/tests/test_model.py
+# ============================================================================
+import numpy as np
+
+from swarm.models.mlp import MLP, local_sgd
+
+
+def test_gradient_matches_finite_differences():
+    m = MLP([5, 7, 4, 3], seed=1)
+    rng = np.random.default_rng(0)
+    x, y = rng.normal(size=(11, 5)), rng.integers(0, 3, size=11)
+    _, g = m.loss_and_grad(x, y)
+    num = np.zeros_like(g)
+    for i in range(m.n_params):
+        t = m.theta[i]
+        m.theta[i] = t + 1e-6
+        lp, _ = m.loss_and_grad(x, y)
+        m.theta[i] = t - 1e-6
+        lm, _ = m.loss_and_grad(x, y)
+        m.theta[i] = t
+        num[i] = (lp - lm) / 2e-6
+    assert np.max(np.abs(num - g)) < 1e-6
+
+
+def test_flat_roundtrip_and_seeded_init():
+    a, b = MLP([4, 6, 3], seed=9), MLP([4, 6, 3], seed=9)
+    assert np.array_equal(a.get_flat(), b.get_flat())
+    v = np.arange(a.n_params, dtype=float)
+    a.set_flat(v)
+    assert np.array_equal(a.get_flat(), v)
+
+
+def test_local_sgd_reduces_loss_and_prox_pulls_toward_anchor():
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(200, 6))
+    y = (x[:, 0] > 0).astype(int)
+    m = MLP([6, 8, 2], seed=0)
+    before = m.evaluate(x, y)[0]
+    anchor = m.get_flat()
+    local_sgd(m, x, y, epochs=5, batch_size=32, lr=0.1, rng=np.random.default_rng(1))
+    assert m.evaluate(x, y)[0] < before
+    free = np.linalg.norm(m.get_flat() - anchor)
+    m2 = MLP([6, 8, 2], seed=0)
+    local_sgd(m2, x, y, epochs=5, batch_size=32, lr=0.1, rng=np.random.default_rng(1),
+              prox_mu=5.0, anchor=anchor)
+    assert np.linalg.norm(m2.get_flat() - anchor) < free
+
+# ============================================================================
+# FILE: swarmshield-week1-2/tests/test_partition.py
+# ============================================================================
+import numpy as np
+import pytest
+
+from swarm.data.partition import capacity_dirichlet_partition, heterogeneity_report
+from swarm.profiles import assign_device_classes, parse_mix
+
+
+def _labels(n=6000, k=10, seed=0):
+    return np.random.default_rng(seed).integers(0, k, n)
+
+
+def test_partition_is_a_true_partition_with_min_size():
+    y = _labels()
+    caps = np.array([1.0] * 30 + [0.35] * 20)
+    parts = capacity_dirichlet_partition(y, caps, 0.2, np.random.default_rng(1), min_size=30)
+    allidx = np.concatenate(parts)
+    assert len(allidx) == len(y) and len(set(allidx.tolist())) == len(y)
+    assert min(len(p) for p in parts) >= 30
+
+
+def test_lower_alpha_is_more_non_iid():
+    y = _labels()
+    caps = np.ones(40)
+    s = {a: heterogeneity_report(y, capacity_dirichlet_partition(
+        y, caps, a, np.random.default_rng(2), 20), 10)["noniid_score"] for a in (0.05, 0.5, 50)}
+    assert s[0.05] > s[0.5] > s[50]
+    assert s[50] < 0.05
+
+
+def test_capacity_drives_data_volume():
+    y = _labels(20000)
+    caps = np.array([3.0] * 10 + [0.35] * 10)
+    parts = capacity_dirichlet_partition(y, caps, 5.0, np.random.default_rng(3), 30)
+    big = np.mean([len(p) for p in parts[:10]])
+    small = np.mean([len(p) for p in parts[10:]])
+    assert big > 4 * small
+
+
+def test_infeasible_request_fails_loudly():
+    with pytest.raises(ValueError):
+        capacity_dirichlet_partition(_labels(100), np.ones(50), 0.3, np.random.default_rng(0), 30)
+
+
+def test_device_class_assignment_is_deterministic_and_proportional():
+    mix = parse_mix("phone=0.5,iot=0.3,gateway=0.2")
+    a = assign_device_classes(100, mix, 7)
+    assert a == assign_device_classes(100, mix, 7)
+    assert a.count("phone") == 50 and a.count("iot") == 30 and a.count("gateway") == 20
+    with pytest.raises(ValueError):
+        parse_mix("toaster=1")
+
+
+def test_prepare_writes_isolated_shards(shards):
+    import json
+
+    m = json.loads((shards / "manifest.json").read_text())
+    assert m["n_nodes"] == 12 and len(m["partition_sha256"]) == 64
+    total = 0
+    for n in m["nodes"]:
+        d = np.load(shards / f"{n['node_id']}.npz")
+        assert d["x_train"].shape[0] == n["n_train"]
+        total += n["n_train"] + n["n_val"]
+    assert total == 4000 - int(4000 * 0.15)
+
+# ============================================================================
+# FILE: swarmshield-week1-2/tests/test_repo_policy.py
+# ============================================================================
+import importlib.util
+import subprocess
+from collections import Counter
+from datetime import date
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+cm = _load("check_commit_msg")
+streak = _load("commit_streak")
+
+
+def test_good_messages_pass():
+    for m in ("feat(data): add capacity-aware dirichlet partitioner",
+              "fix(crypto): reject ciphertext chunks with wrong slot count\n\nbody text here",
+              "Merge branch 'develop' into main"):
+        assert cm.check_message(m) == [], m
+
+
+def test_bad_messages_fail():
+    for m in ("updated stuff", "feat: no scope here", "feat(nope): unknown scope used",
+              "feat(data): Starts uppercase", "feat(data): ends with a period.",
+              "feat(data): x", "feat(data): ok subject\nno blank line", ""):
+        assert cm.check_message(m), m
+
+
+def test_crypto_files_force_crypto_scope():
+    assert cm.check_message("feat(node): tweak things around", ["swarm/crypto/ckks.py"])
+    assert not cm.check_message("feat(crypto): tweak things around", ["swarm/crypto/ckks.py"])
+    assert not cm.check_message("feat(node): tweak things around", ["swarm/node/client.py"])
+
+
+def test_streak_audit_flags_missing_days():
+    counts = Counter({"2026-11-20": 2, "2026-11-22": 1})
+    rows = streak.audit(date(2026, 11, 20), 4, date(2026, 11, 23), counts, skip_weekends=False)
+    assert [(r[1]) for r in rows] == [2, 0, 1, 0]
+    rows = streak.audit(date(2026, 11, 20), 4, date(2026, 11, 21), counts, skip_weekends=False)
+    assert len(rows) == 2  # future days are not judged
+    sat = streak.audit(date(2026, 11, 21), 1, date(2026, 11, 22), Counter(), skip_weekends=True)
+    assert sat[0][2] is True  # 2026-11-21 is a Saturday
+
+
+def test_streak_reads_real_git_log(tmp_path):
+    env = {"GIT_AUTHOR_DATE": "2026-11-20T10:00:00", "GIT_COMMITTER_DATE": "2026-11-20T10:00:00",
+           "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@t", "PATH": __import__("os").environ["PATH"]}
+    run = lambda *a: subprocess.run(a, cwd=tmp_path, env=env, check=True, capture_output=True)  # noqa: E731
+    run("git", "init", "-q")
+    (tmp_path / "f").write_text("x")
+    run("git", "add", "f")
+    run("git", "commit", "-q", "-m", "feat(repo): first commit of project")
+    import os
+
+    cwd = os.getcwd()
+    os.chdir(tmp_path)
+    try:
+        c = streak.commit_days(date(2026, 11, 20), date(2026, 11, 21))
+    finally:
+        os.chdir(cwd)
+    assert c["2026-11-20"] == 1
+
+# ============================================================================
+# FILE: swarmshield-week1-2/tests/test_server_protocol.py
+# ============================================================================
+"""Protocol + adversarial tests against the real FastAPI aggregator (in-process)."""
+
+import json
+import time
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from swarm import security, wire
+from swarm.config import ExperimentConfig
+from swarm.crypto import ckks
+from swarm.server.app import create_app
+
+SECRET = "test-secret"
+
+
+def _cfg(mode):
+    return ExperimentConfig(mode=mode, rounds=2, participation=1.0, min_selected=3, quorum=1.0,
+                            input_dim=4, num_classes=3, hidden=(5,), expected_nodes=3,
+                            round_timeout_s=20, straggler_grace_s=0.5)
+
+
+@pytest.fixture()
+def fhe_env(tmp_path):
+    sk = ckks.new_secret_context()
+    (tmp_path / "public.ctx").write_bytes(ckks.export_public(sk))
+    cfg = _cfg("fhe")
+    app = create_app(cfg, public_ctx_path=str(tmp_path / "public.ctx"), out_dir=str(tmp_path / "o"),
+                     enroll_secret=SECRET)
+    with TestClient(app) as c:
+        yield c, cfg, sk, app.state.coordinator
+
+
+def _enroll(c, nid):
+    r = c.post("/register", json={"node_id": nid, "device_class": "phone", "n_train": 10,
+                                  "n_val": 5, "enroll_secret": SECRET})
+    assert r.status_code == 200
+    return {"Authorization": f"Bearer {r.json()['token']}", "X-Node-Id": nid}, r.json()["token"]
+
+
+def _wait_phase(c, h, phase, t=10):
+    end = time.time() + t
+    while time.time() < end:
+        s = c.get("/status", headers=h).json()
+        if s["phase"] == phase:
+            return s
+        time.sleep(0.1)
+    raise AssertionError(f"never reached {phase}: {s}")
+
+
+def _upload(c, h, tok, nid, rnd, att, chunks, n=10, sign_body=None, ev=None):
+    meta = {"n_samples": n, "train_loss": 1.0}
+    if ev:
+        meta["eval_prev_global"] = ev
+    body = wire.pack([json.dumps(meta).encode(), *chunks])
+    sig = security.sign_update(tok, nid, rnd, att, sign_body or body)
+    return c.post("/update", content=body, headers={**h, "X-Round": str(rnd), "X-Attempt": str(att),
+                                                    "X-Signature": sig})
+
+
+def test_bad_enrollment_and_unauthenticated_access(fhe_env):
+    c, *_ = fhe_env
+    assert c.post("/register", json={"node_id": "x", "n_train": 1, "n_val": 1,
+                                     "enroll_secret": "wrong"}).status_code == 401
+    assert c.get("/status").status_code == 401
+    assert c.get("/status", headers={"X-Node-Id": "x", "Authorization": "Bearer nope"}
+                 ).status_code == 401
+
+
+def test_aggregator_refuses_to_start_with_secret_key(tmp_path):
+    sk = ckks.new_secret_context()
+    (tmp_path / "secret.ctx").write_bytes(ckks.export_secret(sk))
+    with pytest.raises(ckks.CryptoError):
+        create_app(_cfg("fhe"), public_ctx_path=str(tmp_path / "secret.ctx"),
+                   out_dir=str(tmp_path / "o"), enroll_secret=SECRET)
+
+
+def test_full_encrypted_round_and_adversarial_uploads(fhe_env):
+    c, cfg, sk, coord = fhe_env
+    n_params = coord.n_params
+    codec = ckks.CKKSCodec(sk, n_params)
+    nodes = {n: _enroll(c, n) for n in ("node-1", "node-2", "node-3")}
+    h1, t1 = nodes["node-1"]
+    s = _wait_phase(c, h1, "collecting")
+    assert s["round"] == 1 and s["selected"]
+    assert c.get("/global", headers=h1).status_code == 204  # version 0: seeded init, nothing sent
+
+    rng = np.random.default_rng(0)
+    ws = {n: rng.normal(size=n_params) for n in nodes}
+    cts = {n: codec.encrypt(w) for n, w in ws.items()}
+
+    # --- attacks that must all be rejected -------------------------------------------------
+    assert _upload(c, h1, t1, "node-1", 1, 0, [b"junk"]).status_code == 422          # not a ciphertext
+    assert _upload(c, h1, t1, "node-1", 1, 0, cts["node-1"], sign_body=b"other").status_code == 401
+    assert _upload(c, h1, t1, "node-1", 2, 0, cts["node-1"]).status_code == 409      # wrong round
+    plain = [np.ones(n_params).tobytes()]
+    assert _upload(c, h1, t1, "node-1", 1, 0, plain).status_code == 422              # plaintext refused
+    # --- honest uploads ---------------------------------------------------------------------
+    for n, (h, t) in nodes.items():
+        assert _upload(c, h, t, n, 1, 0, cts[n], n=10).status_code == 200
+    assert _upload(c, h1, t1, "node-1", 1, 0, cts["node-1"]).status_code == 409      # duplicate
+
+    s = _wait_phase(c, h1, "collecting")
+    while s["round"] != 2:
+        time.sleep(0.1)
+        s = c.get("/status", headers=h1).json()
+    r = c.get("/global", headers=h1)
+    assert r.status_code == 200 and r.headers["x-model-version"] == "1"
+    got = codec.decrypt(wire.unpack(r.content))
+    expected = np.mean([ws[n] for n in nodes], axis=0)  # equal n_samples -> plain mean
+    assert np.max(np.abs(got - expected)) < 1e-5
+    # the aggregator object really never held plaintext weights or the secret key
+    assert not coord.pub_ctx.has_secret_key()
+
+
+def test_plain_mode_baseline_fedavg(tmp_path):
+    cfg = _cfg("plain")
+    app = create_app(cfg, public_ctx_path=None, out_dir=str(tmp_path), enroll_secret=SECRET)
+    with TestClient(app) as c:
+        nodes = {n: _enroll(c, n) for n in ("a", "b", "c")}
+        ha, _ = nodes["a"]
+        _wait_phase(c, ha, "collecting")
+        n_params = app.state.coordinator.n_params
+        vecs = {"a": np.full(n_params, 1.0), "b": np.full(n_params, 2.0), "c": np.full(n_params, 6.0)}
+        ns = {"a": 10, "b": 10, "c": 20}
+        for n, (h, t) in nodes.items():
+            assert _upload(c, h, t, n, 1, 0, [vecs[n].tobytes()], n=ns[n]).status_code == 200
+        s = c.get("/status", headers=ha).json()
+        while s["round"] != 2:
+            time.sleep(0.1)
+            s = c.get("/status", headers=ha).json()
+        got = np.frombuffer(wire.unpack(c.get("/global", headers=ha).content)[0])
+        assert np.allclose(got, (1 * 10 + 2 * 10 + 6 * 20) / 40)
+        assert _upload(c, ha, nodes["a"][1], "a", 2, 0, [np.full(n_params, np.nan).tobytes()]
+                       ).status_code == 422
+
+# ============================================================================
+# FILE: swarmshield-week1-2/tests/test_simulation.py
+# ============================================================================
+import numpy as np
+
+from swarm.config import ExperimentConfig
+from swarm.fl.selection import dropout_draw, select_participants
+from swarm.sim.engine import run_simulation
+
+
+def test_selection_is_deterministic_and_sized():
+    ids = [f"node-{i:04d}" for i in range(40)]
+    a = select_participants(ids, 0.25, 3, 7, 2, 0)
+    assert a == select_participants(list(reversed(ids)), 0.25, 3, 7, 2, 0)
+    assert len(a) == 10 and len(set(a)) == 10
+    assert a != select_participants(ids, 0.25, 3, 7, 3, 0)
+    assert a != select_participants(ids, 0.25, 3, 7, 2, 1)
+
+
+def test_dropout_rate_matches_probability():
+    hits = sum(dropout_draw(c, r, 0, 0.2) for c in range(200) for r in range(50))
+    assert abs(hits / 10000 - 0.2) < 0.02
+
+
+def test_federated_training_learns_and_plain_equals_fhe(shards):
+    res = {}
+    for mode in ("plain", "fhe"):
+        cfg = ExperimentConfig(mode=mode, rounds=5, participation=0.6, local_epochs=2)
+        res[mode] = run_simulation(shards, cfg, keep_weights=True)
+    assert res["plain"].history[-1]["test_acc"] > res["plain"].history[0]["test_acc"] + 0.15
+    drift = max(np.max(np.abs(a - b)) for a, b in
+                zip(res["plain"].global_weights, res["fhe"].global_weights, strict=True))
+    assert drift < 1e-4
+    assert abs(res["plain"].final_acc - res["fhe"].final_acc) < 0.01
+    assert res["fhe"].history[1]["upload_bytes_per_node"] > 10 * res["plain"].history[1][
+        "upload_bytes_per_node"]
+
+# ============================================================================
+# FILE: swarmshield-week1-2/tests/test_wire_security.py
+# ============================================================================
+import pytest
+
+from swarm import security, wire
+
+
+def test_wire_roundtrip_and_rejects_garbage():
+    parts = [b"", b"abc", b"\x00" * 1000]
+    assert wire.unpack(wire.pack(parts)) == parts
+    for bad in (b"", b"\x00\x00\x00\x05", wire.pack(parts)[:-1], wire.pack(parts) + b"x"):
+        with pytest.raises(ValueError):
+            wire.unpack(bad)
+
+
+def test_signature_binds_node_round_attempt_and_body():
+    tok = security.new_token()
+    body = b"ciphertext"
+    sig = security.sign_update(tok, "node-1", 3, 0, body)
+    assert security.verify_update(tok, "node-1", 3, 0, body, sig)
+    assert not security.verify_update(tok, "node-2", 3, 0, body, sig)   # other node
+    assert not security.verify_update(tok, "node-1", 4, 0, body, sig)   # replay in later round
+    assert not security.verify_update(tok, "node-1", 3, 1, body, sig)   # other attempt
+    assert not security.verify_update(tok, "node-1", 3, 0, body + b"x", sig)  # tampered
+    assert not security.verify_update("other-token", "node-1", 3, 0, body, sig)
+    assert not security.verify_update(tok, "node-1", 3, 0, body, "")
+
+# ============================================================================
+# FILE: swarmshield-week1-2/.dockerignore
+# ============================================================================
+.git
+.github
+data
+runs
+keys
+reports
+tests
+docs
+__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+docker-compose*.yml
+
+# ============================================================================
+# FILE: swarmshield-week1-2/.env.example
+# ============================================================================
+# Copy to .env and change. Used by docker-compose for the enrolment secret.
+SWARM_ENROLL_SECRET=change-me-to-a-long-random-string
+
+# ============================================================================
+# FILE: swarmshield-week1-2/.githooks/commit-msg
+# ============================================================================
+#!/bin/sh
+# Enforces docs/GIT_WORKFLOW.md commit policy. Enable with: git config core.hooksPath .githooks
+exec python3 scripts/check_commit_msg.py "$1"
+
+# ============================================================================
+# FILE: swarmshield-week1-2/.githooks/pre-push
+# ============================================================================
+#!/bin/sh
+# Fast safety net before anything leaves your machine: lint + crypto/unit tests.
+set -e
+python3 -m ruff check . 
+python3 -m pytest -q -m "not integration" -x
+
+# ============================================================================
+# FILE: swarmshield-week1-2/.github/CODEOWNERS
+# ============================================================================
+# Cryptographic code needs a second pair of eyes before merge (see docs/GIT_WORKFLOW.md).
+# Replace @your-github-handle / @reviewer-handle with real accounts.
+/swarm/crypto/            @your-github-handle @reviewer-handle
+/tests/test_crypto.py     @your-github-handle @reviewer-handle
+/swarm/security.py        @your-github-handle @reviewer-handle
+/.github/                 @your-github-handle
+
+# ============================================================================
+# FILE: swarmshield-week1-2/.github/workflows/ci.yml
+# ============================================================================
+name: ci
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  commit-policy:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11"}
+      - name: Every commit in the PR follows the policy
+        run: python scripts/check_commit_msg.py --range origin/${{ github.base_ref }}..HEAD
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11"}
+      - run: pip install ruff
+      - run: ruff check .
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "${{ matrix.python }}", cache: pip}
+      - run: pip install -r requirements-dev.txt
+      - name: Unit + protocol tests
+        run: pytest -m "not integration"
+      - name: Integration (real aggregator + edge-node processes over HTTP)
+        run: pytest -m integration
+
+  crypto-gate:
+    # Runs always (cheap), and ENFORCES review when cryptographic files changed.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11", cache: pip}
+      - run: pip install -r requirements.txt
+      - name: Mathematical validation of encrypted aggregation
+        run: python scripts/validate_encrypted_aggregation.py --quick
+      - uses: actions/upload-artifact@v4
+        with:
+          name: encrypted-aggregation-validation
+          path: reports/encrypted_aggregation_validation.*
+      - name: Require `crypto-reviewed` label when crypto code changed
+        if: github.event_name == 'pull_request'
+        run: |
+          changed=$(git diff --name-only origin/${{ github.base_ref }}...HEAD)
+          if echo "$changed" | grep -E '^(swarm/crypto/|swarm/security.py|tests/test_crypto.py)' >/dev/null; then
+            echo "Cryptographic code changed."
+            if ! jq -e '[.pull_request.labels[].name] | index("crypto-reviewed")' "$GITHUB_EVENT_PATH" >/dev/null; then
+              echo "::error::PR touches crypto code but lacks the 'crypto-reviewed' label (set after a second reviewer approves)."
+              exit 1
+            fi
+          fi
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11", cache: pip}
+      - run: pip install -r requirements.txt
+      - name: Generate a 12-node swarm and validate the compose file
+        run: |
+          python -m swarm.data.prepare --nodes 12 --alpha 0.3 --samples 6000 --min-size 40 --out data/shards
+          python scripts/gen_compose.py --shards data/shards --mode fhe --out docker-compose.yml
+          docker compose config -q
+      - name: Build image
+        run: docker build -t swarmshield:ci .
+      - name: Smoke-run the container swarm (3 rounds, encrypted)
+        run: |
+          python scripts/gen_compose.py --shards data/shards --mode fhe --rounds 3 --participation 0.5 --out docker-compose.yml
+          mkdir -p runs && chmod 777 runs
+          timeout 600 docker compose up --abort-on-container-exit --exit-code-from aggregator
+          test -f runs/latest/summary.json && cat runs/latest/summary.json
+
+# ============================================================================
+# FILE: swarmshield-week1-2/.gitignore
+# ============================================================================
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+# generated artefacts - regenerate with `make data` / `make keys`
+data/shards/
+runs/
+keys/
+*.ctx
+# keep the committed reports folder, ignore scratch output
+reports/*.tmp
+.env
+
+# ============================================================================
+# FILE: swarmshield-week1-2/.pre-commit-config.yaml
+# ============================================================================
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.6.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-added-large-files
+        args: ["--maxkb=1024"]
+      - id: detect-private-key
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.5.7
+    hooks:
+      - id: ruff
+        args: [--fix]
+  - repo: local
+    hooks:
+      - id: commit-message-policy
+        name: commit message policy (type(scope): subject, crypto scope rule)
+        entry: python3 scripts/check_commit_msg.py
+        language: system
+        stages: [commit-msg]
+      - id: block-key-material
+        name: block committed CKKS key material
+        entry: python3 -c "import sys; sys.exit(1 if sys.argv[1:] else 0)"
+        language: system
+        files: '\.(ctx|key|pem)$'
+
+# ============================================================================
+# FILE: swarmshield-week1-2/Dockerfile
+# ============================================================================
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+COPY swarm ./swarm
+COPY scripts ./scripts
+
+# Unprivileged user: edge devices must not run as root.
+RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin swarm
+USER 10001
+
+# ============================================================================
+# FILE: swarmshield-week1-2/Makefile
+# ============================================================================
+PY ?= python3
+NODES ?= 100
+ALPHA ?= 0.2
+MODE ?= fhe
+ROUNDS ?= 15
+
+.PHONY: setup test test-all lint data sim validate local-net compose up down plain-up hooks streak demo clean
+
+setup:            ## create venv + install deps + enable git hooks
+	$(PY) -m venv .venv && . .venv/bin/activate && pip install -r requirements-dev.txt
+	-sh scripts/install_hooks.sh
+
+lint:
+	$(PY) -m ruff check .
+
+test:             ## fast tests (no spawned processes)
+	$(PY) -m pytest -m "not integration"
+
+test-all:         ## everything, incl. real aggregator + node processes
+	$(PY) -m pytest
+
+data:             ## non-IID shards + heterogeneity report: make data NODES=200 ALPHA=0.1
+	$(PY) -m swarm.data.prepare --nodes $(NODES) --alpha $(ALPHA) --out data/shards
+
+sim:              ## in-process plain-vs-encrypted comparison (no docker)
+	$(PY) -m swarm.sim.run --shards data/shards --mode both --rounds $(ROUNDS)
+
+validate:         ## Week-2 evidence: mathematical validation of encrypted aggregation
+	$(PY) scripts/validate_encrypted_aggregation.py
+
+local-net:        ## real aggregator + node processes on localhost
+	$(PY) -m swarm.sim.local_network --shards data/shards --nodes 12 --rounds 5 --mode $(MODE)
+
+compose:          ## generate docker-compose for the shards in data/shards
+	$(PY) scripts/gen_compose.py --shards data/shards --mode $(MODE) --rounds $(ROUNDS) --out docker-compose.yml
+
+up:               ## build + run the container swarm (needs `make data compose` first)
+	mkdir -p runs && chmod 777 runs
+	docker compose up --build --abort-on-container-exit --exit-code-from aggregator
+
+down:
+	docker compose down -v
+
+demo:             ## shards -> compose -> swarm, 12 nodes
+	$(MAKE) data NODES=12 ALPHA=0.3
+	$(MAKE) compose
+	$(MAKE) up
+
+hooks:
+	sh scripts/install_hooks.sh
+
+streak:           ## daily-commit audit: make streak START=2026-11-20
+	$(PY) scripts/commit_streak.py --start $(START) --days 14
+
+clean:
+	rm -rf runs/* keys data/shards .pytest_cache .ruff_cache
+
+# ============================================================================
+# FILE: swarmshield-week1-2/docker-compose.yml
+# ============================================================================
+# GENERATED by scripts/gen_compose.py - do not edit by hand; regenerate instead.
+# 12 edge nodes | mode=fhe | dataset=synthetic | non-IID score=0.311
+name: swarmshield
+
+x-node-hardening: &hardening
+  read_only: true
+  user: "10001:10001"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 64
+  tmpfs: [/tmp]
+  restart: "no"
+  networks: [swarm]
+
+services:
+  keygen:
+    build: .
+    image: swarmshield:latest
+    command: python -m swarm.crypto.keygen --public /keys-public/public.ctx --secret /keys-secret/secret.ctx
+    user: "0:0"
+    environment:
+      SWARM_KEYS_WORLD_READABLE: "1"
+    volumes:
+      - keys_public:/keys-public
+      - keys_secret:/keys-secret
+    networks: [swarm]
+
+  aggregator:
+    build: .
+    image: swarmshield:latest
+    command: python -m swarm.server.main
+    environment:
+      SWARM_MODE: "fhe"
+      SWARM_ROUNDS: "15"
+      SWARM_PARTICIPATION: "0.3"
+      SWARM_INPUT_DIM: "32"
+      SWARM_NUM_CLASSES: "10"
+      SWARM_ENROLL_SECRET: "${SWARM_ENROLL_SECRET:-dev-enroll-secret-change-me}"
+      SWARM_EXPECTED_NODES: "12"
+      SWARM_PORT: "8080"
+      SWARM_OUT_DIR: "/runs/latest"
+      SWARM_EXIT_WHEN_DONE: "1"
+      SWARM_PUBLIC_CTX: "/keys/public.ctx"
+    volumes:
+      - ./runs:/runs
+      - keys_public:/keys:ro
+    ports:
+      - "8080:8080"
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [swarm]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8080/healthz')"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    depends_on:
+      keygen: {condition: service_completed_successfully}
+
+  node-0001:
+    build: .
+    image: swarmshield:latest
+    command: python -m swarm.node.client
+    <<: *hardening
+    cpus: 0.5
+    mem_limit: 160m
+    environment:
+      SWARM_ENROLL_SECRET: "${SWARM_ENROLL_SECRET:-dev-enroll-secret-change-me}"
+      SWARM_NODE_ID: "node-0001"
+      SWARM_DEVICE_CLASS: "phone"
+      SWARM_SHARD: "/data/shard.npz"
+      SWARM_SERVER_URL: "http://aggregator:8080"
+      SWARM_TIME_SCALE: "0.1"
+      SWARM_SECRET_CTX: "/keys/secret.ctx"
+    volumes:
+      - ./data/shards/node-0001.npz:/data/shard.npz:ro
+      - keys_secret:/keys:ro
+    depends_on:
+      aggregator: {condition: service_healthy}
+
+  node-0002:
+    build: .
+    image: swarmshield:latest
+    command: python -m swarm.node.client
+    <<: *hardening
+    cpus: 0.25
+    mem_limit: 128m
+    environment:
+      SWARM_ENROLL_SECRET: "${SWARM_ENROLL_SECRET:-dev-enroll-secret-change-me}"
+      SWARM_NODE_ID: "node-0002"
+      SWARM_DEVICE_CLASS: "iot"
+      SWARM_SHARD: "/data/shard.npz"
+      SWARM_SERVER_URL: "http://aggregator:8080"
+      SWARM_TIME_SCALE: "0.1"
+      SWARM_SECRET_CTX: "/keys/secret.ctx"
+    volumes:
+      - ./data/shards/node-0002.npz:/data/shard.npz:ro
+      - keys_secret:/keys:ro
+    depends_on:
+      aggregator: {condition: service_healthy}
+
+  node-0003:
+    build: .
+    image: swarmshield:latest
+    command: python -m swarm.node.client
+    <<: *hardening
+    cpus: 0.5
+    mem_limit: 160m
+    environment:
+      SWARM_ENROLL_SECRET: "${SWARM_ENROLL_SECRET:-dev-enroll-secret-change-me}"
+      SWARM_NODE_ID: "node-0003"
+      SWARM_DEVICE_CLASS: "phone"
+      SWARM_SHARD: "/data/shard.npz"
+      SWARM_SERVER_URL: "http://aggregator:8080"
+      SWARM_TIME_SCALE: "0.1"
+      SWARM_SECRET_CTX: "/keys/secret.ctx"
+    volumes:
+      - ./data/shards/node-0003.npz:/data/shard.npz:ro
+      - keys_secret:/keys:ro
+    depends_on:
+      aggregator: {condition: service_healthy}
+
+  node-0004:
+    build: .
+    image: swarmshield:latest
+    command: python -m swarm.node.client
+    <<: *hardening
+    cpus: 0.25
+    mem_limit: 128m
+    environment:
+      SWARM_ENROLL_SECRET: "${SWARM_ENROLL_SECRET:-dev-enroll-secret-change-me}"
+      SWARM_NODE_ID: "node-0004"
+      SWARM_DEVICE_CLASS: "iot"
+      SWARM_SHARD: "/data/shard.npz"
+      SWARM_SERVER_URL: "http://aggregator:8080"
+      SWARM_TIME_SCALE: "0.1"
+      SWARM_SECRET_CTX: "/keys/secret.ctx"
+    volumes:
+      - ./data/shards/node-0004.npz:/data/shard.npz:ro
+      - keys_secret:/keys:ro
+    depends_on:
+      aggregator: {condition: service_healthy}
+
+  node-0005:
+    build: .
+    image: swarmshield:latest
+    command: python -m swarm.node.client
+    <<: *hardening
+    cpus: 0.25
+    mem_limit: 128m
+    environment:
+      SWARM_ENROLL_SECRET: "${SWARM_ENROLL_SECRET:-dev-enroll-secret-change-me}"
+      SWARM_NODE_ID: "node-0005"
+      SWARM_DEVICE_CLASS: "iot"
+      SWARM_SHARD: "/data/shard.npz"
+      SWARM_SERVER_URL: "http://aggregator:8080"
+      SWARM_TIME_SCALE: "0.1"
+      SWARM_SECRET_CTX: "/keys/secret.ctx"
+    volumes:
+      - ./data/shards/node-0005.npz:/data/shard.npz:ro
+      - keys_secret:/keys:ro
+    depends_on:
+      aggregator: {condition: service_healthy}
+
+  node-0006:
+    build: .
+    image: swarmshield:latest
+    command: python -m swarm.node.client
+    <<: *hardening
+    cpus: 0.5
+    mem_limit: 160m
+    environment:
+      SWARM_ENROLL_SECRET: "${SWARM_ENROLL_SECRET:-dev-enroll-secret-change-me}"
+      SWARM_NODE_ID: "node-0006"
+      SWARM_DEVICE_CLASS: "phone"
+      SWARM_SHARD: "/data/shard.npz"
+      SWARM_SERVER_URL: "http://aggregator:8080"
+      SWARM_TIME_SCALE: "0.1"
+      SWARM_SECRET_CTX: "/keys/secret.ctx"
+    volumes:
+      - ./data/shards/node-0006.npz:/data/shard.npz:ro
+      - keys_secret:/keys:ro
+    depends_on:
+      aggregator: {condition: service_healthy}
+
+  node-0007:
+    build: .
+    image: swarmshield:latest
+    command: python -m swarm.node.client
+    <<: *hardening
+    cpus: 0.5
+    mem_limit: 160m
+    environment:
+      SWARM_ENROLL_SECRET: "${SWARM_ENROLL_SECRET:-dev-enroll-secret-change-me}"
+      SWARM_NODE_ID: "node-0007"
+      SWARM_DEVICE_CLASS: "phone"
+      SWARM_SHARD: "/data/shard.npz"
+      SWARM_SERVER_URL: "http://aggregator:8080"
+      SWARM_TIME_SCALE: "0.1"
+      SWARM_SECRET_CTX: "/keys/secret.ctx"
+    volumes:
+      - ./data/shards/node-0007.npz:/data/shard.npz:ro
+      - keys_secret:/keys:ro
+    depends_on:
+      aggregator: {condition: service_healthy}
+
+  node-0008:
+    build: .
+    image: swarmshield:latest
+    command: python -m swarm.node.client
+    <<: *hardening
+    cpus: 0.5
+    mem_limit: 160m
+    environment:
+      SWARM_ENROLL_SECRET: "${SWARM_ENROLL_SECRET:-dev-enroll-secret-change-me}"
+      SWARM_NODE_ID: "node-0008"
+      SWARM_DEVICE_CLASS: "phone"
+      SWARM_SHARD: "/data/shard.npz"
+      SWARM_SERVER_URL: "http://aggregator:8080"
+      SWARM_TIME_SCALE: "0.1"
+      SWARM_SECRET_CTX: "/keys/secret.ctx"
+    volumes:
+      - ./data/shards/node-0008.npz:/data/shard.npz:ro
+      - keys_secret:/keys:ro
+    depends_on:
+      aggregator: {condition: service_healthy}
+
+  node-0009:
+    build: .
+    image: swarmshield:latest
+    command: python -m swarm.node.client
+    <<: *hardening
+    cpus: 0.5
+    mem_limit: 160m
+    environment:
+      SWARM_ENROLL_SECRET: "${SWARM_ENROLL_SECRET:-dev-enroll-secret-change-me}"
+      SWARM_NODE_ID: "node-0009"
+      SWARM_DEVICE_CLASS: "phone"
+      SWARM_SHARD: "/data/shard.npz"
+      SWARM_SERVER_URL: "http://aggregator:8080"
+      SWARM_TIME_SCALE: "0.1"
+      SWARM_SECRET_CTX: "/keys/secret.ctx"
+    volumes:
+      - ./data/shards/node-0009.npz:/data/shard.npz:ro
+      - keys_secret:/keys:ro
+    depends_on:
+      aggregator: {condition: service_healthy}
+
+  node-0010:
+    build: .
+    image: swarmshield:latest
+    command: python -m swarm.node.client
+    <<: *hardening
+    cpus: 0.25
+    mem_limit: 128m
+    environment:
+      SWARM_ENROLL_SECRET: "${SWARM_ENROLL_SECRET:-dev-enroll-secret-change-me}"
+      SWARM_NODE_ID: "node-0010"
+      SWARM_DEVICE_CLASS: "iot"
+      SWARM_SHARD: "/data/shard.npz"
+      SWARM_SERVER_URL: "http://aggregator:8080"
+      SWARM_TIME_SCALE: "0.1"
+      SWARM_SECRET_CTX: "/keys/secret.ctx"
+    volumes:
+      - ./data/shards/node-0010.npz:/data/shard.npz:ro
+      - keys_secret:/keys:ro
+    depends_on:
+      aggregator: {condition: service_healthy}
+
+  node-0011:
+    build: .
+    image: swarmshield:latest
+    command: python -m swarm.node.client
+    <<: *hardening
+    cpus: 0.5
+    mem_limit: 160m
+    environment:
+      SWARM_ENROLL_SECRET: "${SWARM_ENROLL_SECRET:-dev-enroll-secret-change-me}"
+      SWARM_NODE_ID: "node-0011"
+      SWARM_DEVICE_CLASS: "phone"
+      SWARM_SHARD: "/data/shard.npz"
+      SWARM_SERVER_URL: "http://aggregator:8080"
+      SWARM_TIME_SCALE: "0.1"
+      SWARM_SECRET_CTX: "/keys/secret.ctx"
+    volumes:
+      - ./data/shards/node-0011.npz:/data/shard.npz:ro
+      - keys_secret:/keys:ro
+    depends_on:
+      aggregator: {condition: service_healthy}
+
+  node-0012:
+    build: .
+    image: swarmshield:latest
+    command: python -m swarm.node.client
+    <<: *hardening
+    cpus: 0.25
+    mem_limit: 128m
+    environment:
+      SWARM_ENROLL_SECRET: "${SWARM_ENROLL_SECRET:-dev-enroll-secret-change-me}"
+      SWARM_NODE_ID: "node-0012"
+      SWARM_DEVICE_CLASS: "iot"
+      SWARM_SHARD: "/data/shard.npz"
+      SWARM_SERVER_URL: "http://aggregator:8080"
+      SWARM_TIME_SCALE: "0.1"
+      SWARM_SECRET_CTX: "/keys/secret.ctx"
+    volumes:
+      - ./data/shards/node-0012.npz:/data/shard.npz:ro
+      - keys_secret:/keys:ro
+    depends_on:
+      aggregator: {condition: service_healthy}
+
+networks:
+  swarm: {}
+
+volumes:
+  keys_public: {}
+  keys_secret: {}
+
+# ============================================================================
+# FILE: swarmshield-week1-2/pyproject.toml
+# ============================================================================
+[project]
+name = "swarmshield"
+version = "0.2.0"
+description = "SwarmShield - privacy-preserving federated learning over a simulated edge swarm (FedAvg + CKKS homomorphic aggregation)"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.26",
+  "scikit-learn>=1.4",
+  "tenseal>=0.3.15",
+  "fastapi>=0.110",
+  "uvicorn>=0.29",
+  "httpx>=0.27",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["B008"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+  "integration: spins up a real aggregator + edge-node processes on localhost (slower)",
+]
+addopts = "-q"
+
+# ============================================================================
+# FILE: swarmshield-week1-2/requirements-dev.txt
+# ============================================================================
+-r requirements.txt
+matplotlib>=3.8
+pytest>=8.0
+ruff>=0.5
+pre-commit>=3.7
+
+# ============================================================================
+# FILE: swarmshield-week1-2/requirements.txt
+# ============================================================================
+numpy>=1.26
+scikit-learn>=1.4
+tenseal>=0.3.15
+fastapi>=0.110
+uvicorn>=0.29
+httpx>=0.27
+

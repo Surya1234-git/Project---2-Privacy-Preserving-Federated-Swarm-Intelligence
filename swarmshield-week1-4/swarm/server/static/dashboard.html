@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SwarmShield - admin dashboard</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1b1f24; --mute:#6a7380; --line:#e2e6ec;
+          --ok:#1a9b5b; --warn:#d98a00; --bad:#d6334a; --idle:#c3cad4; --acc:#2563eb; --acc2:#7c3aed; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0f1318; --card:#171c23; --ink:#e7ebf0; --mute:#8b96a5; --line:#262d37;
+            --ok:#35c77f; --warn:#f0a62b; --bad:#ff5d73; --idle:#3a4350; --acc:#5b8def; --acc2:#a78bfa; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+  header { display:flex; flex-wrap:wrap; gap:10px 16px; align-items:center; padding:14px 20px; border-bottom:1px solid var(--line); background:var(--card); }
+  header h1 { font-size:17px; margin:0; font-weight:650; }
+  .pill { padding:2px 10px; border-radius:999px; font-size:12px; font-weight:600; background:var(--idle); color:#fff; }
+  .pill.collecting,.pill.aggregating,.pill.screening { background:var(--acc); }
+  .pill.eval { background:var(--acc2); } .pill.finished { background:var(--ok); } .pill.waiting { background:var(--warn); }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; margin-left:auto; }
+  .chip { font-size:12px; color:var(--mute); border:1px solid var(--line); padding:2px 8px; border-radius:6px; }
+  main { padding:16px 20px 40px; display:grid; gap:14px; grid-template-columns:repeat(12,1fr); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; min-width:0; }
+  .card h2 { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--mute); margin:0 0 10px; font-weight:650; }
+  .kpi { grid-column:span 2; } .kpi .v { font-size:26px; font-weight:700; } .kpi .s { color:var(--mute); font-size:12px; }
+  .w6 { grid-column:span 6; } .w4 { grid-column:span 4; } .w8 { grid-column:span 8; } .w12 { grid-column:span 12; }
+  @media (max-width:1000px) { .kpi { grid-column:span 4; } .w6,.w4,.w8 { grid-column:span 12; } }
+  svg { width:100%; height:auto; display:block; }
+  .axis { stroke:var(--line); } .lbl { fill:var(--mute); font-size:10px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(22px,1fr)); gap:4px; }
+  .tile { aspect-ratio:1; border-radius:5px; background:var(--idle); font-size:9px; display:flex; align-items:center; justify-content:center; color:#fff; font-weight:700; border:2px solid transparent; }
+  .tile.sub { background:var(--ok); } .tile.sel { background:var(--warn); } .tile.ban { background:var(--bad); }
+  .tile.sus { border-color:var(--bad); }
+  .legend { display:flex; gap:12px; flex-wrap:wrap; margin-top:10px; color:var(--mute); font-size:12px; }
+  .legend i { display:inline-block; width:10px; height:10px; border-radius:3px; margin-right:5px; vertical-align:-1px; }
+  table { width:100%; border-collapse:collapse; } th,td { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line); font-size:13px; }
+  th { color:var(--mute); font-weight:600; font-size:12px; }
+  .bar { height:8px; border-radius:4px; background:var(--idle); overflow:hidden; } .bar > b { display:block; height:100%; background:var(--ok); }
+  .bad { color:var(--bad); font-weight:600; } .mute { color:var(--mute); }
+  .bk { display:flex; flex-wrap:wrap; gap:8px; } .bucket { border:1px solid var(--line); border-radius:8px; padding:6px 8px; font-size:12px; }
+  .bucket.fl { border-color:var(--bad); background:color-mix(in srgb, var(--bad) 10%, transparent); }
+  #gate { max-width:420px; margin:12vh auto; text-align:center; } #gate input { width:100%; padding:8px 10px; margin:10px 0; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--ink); }
+  #gate button { padding:8px 16px; border:0; border-radius:8px; background:var(--acc); color:#fff; font-weight:600; cursor:pointer; }
+  #err { color:var(--bad); padding:6px 20px; }
+</style>
+</head>
+<body>
+<div id="gate" class="card" hidden>
+  <h1 style="font-size:18px;margin:0 0 6px">Admin token required</h1>
+  <div class="mute">Printed in the aggregator log ("dashboard: ...#token=...") or set via SWARM_ADMIN_TOKEN.</div>
+  <input id="tok" type="password" placeholder="admin token" autocomplete="off">
+  <button id="go">Open dashboard</button>
+</div>
+<div id="app" hidden>
+  <header>
+    <h1>SwarmShield <span class="mute" style="font-weight:400">admin</span></h1>
+    <span id="phase" class="pill">-</span>
+    <span id="roundtxt" class="mute"></span>
+    <div id="chips" class="chips"></div>
+  </header>
+  <div id="err"></div>
+  <main>
+    <div class="card kpi"><h2>Global accuracy</h2><div class="v" id="k-acc">-</div><div class="s" id="k-acc-s"></div></div>
+    <div class="card kpi"><h2>Participation</h2><div class="v" id="k-part">-</div><div class="s" id="k-part-s"></div></div>
+    <div class="card kpi"><h2>Privacy spent (&epsilon;)</h2><div class="v" id="k-eps">-</div><div class="s" id="k-eps-s"></div></div>
+    <div class="card kpi"><h2>Malicious actors</h2><div class="v" id="k-ban">0</div><div class="s" id="k-ban-s"></div></div>
+    <div class="card kpi"><h2>Uploaded</h2><div class="v" id="k-in">-</div><div class="s">MB from nodes</div></div>
+    <div class="card kpi"><h2>Downloaded</h2><div class="v" id="k-out">-</div><div class="s">MB to nodes</div></div>
+
+    <div class="card w8"><h2>Global model accuracy by version (federated evaluation)</h2><div id="ch-acc"></div></div>
+    <div class="card w4"><h2>Participation by device class</h2><div id="classes"></div></div>
+
+    <div class="card w6"><h2>Contributors per round</h2><div id="ch-part"></div></div>
+    <div class="card w6"><h2>Privacy budget (&epsilon;) per round</h2><div id="ch-eps"></div></div>
+
+    <div class="card w12"><h2>Swarm map</h2><div id="map" class="grid"></div>
+      <div class="legend"><span><i style="background:var(--ok)"></i>uploaded this round</span><span><i style="background:var(--warn)"></i>selected, pending</span><span><i style="background:var(--idle)"></i>idle</span><span><i style="background:var(--bad)"></i>banned</span><span><i style="border:2px solid var(--bad);background:transparent"></i>high suspicion</span><span>P phone &middot; I iot &middot; G gateway</span></div></div>
+
+    <div class="card w6"><h2>Most suspicious nodes</h2><table id="sus"></table></div>
+    <div class="card w6"><h2>Latest screening (buckets of encrypted updates)</h2><div id="screen" class="bk"></div></div>
+  </main>
+</div>
+<script>
+(function () {
+  "use strict";
+  var token = null, timer = null;
+  var $ = function (id) { return document.getElementById(id); };
+  var SVGNS = "http://www.w3.org/2000/svg";
+
+  function el(tag, attrs, text) {
+    var e = document.createElement(tag);
+    if (attrs) for (var k in attrs) e.setAttribute(k, attrs[k]);
+    if (text !== undefined && text !== null) e.textContent = String(text);   // never innerHTML: node ids are untrusted
+    return e;
+  }
+  function svg(tag, attrs, text) {
+    var e = document.createElementNS(SVGNS, tag);
+    if (attrs) for (var k in attrs) e.setAttribute(k, attrs[k]);
+    if (text !== undefined) e.textContent = String(text);
+    return e;
+  }
+  function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
+  function pct(x) { return x === null || x === undefined ? "-" : (100 * x).toFixed(1) + "%"; }
+  function mb(x) { return (x / 1e6).toFixed(1); }
+
+  // ---- tiny SVG line/bar charts -------------------------------------------------------
+  function lineChart(host, series, opts) {
+    clear(host);
+    var W = 560, H = 200, L = 38, R = 10, T = 10, B = 24;
+    var s = svg("svg", { viewBox: "0 0 " + W + " " + H, role: "img" });
+    var xs = [], ys = [];
+    series.forEach(function (ln) { ln.pts.forEach(function (p) { xs.push(p[0]); ys.push(p[1]); }); });
+    if (!xs.length) { s.appendChild(svg("text", { x: W / 2, y: H / 2, "text-anchor": "middle", "class": "lbl" }, "no data yet")); host.appendChild(s); return; }
+    var x0 = Math.min.apply(null, xs), x1 = Math.max.apply(null, xs);
+    var y0 = opts.ymin !== undefined ? opts.ymin : Math.min.apply(null, ys);
+    var y1 = opts.ymax !== undefined ? opts.ymax : Math.max.apply(null, ys);
+    if (x1 === x0) x1 = x0 + 1; if (y1 === y0) y1 = y0 + 1;
+    var X = function (v) { return L + (v - x0) / (x1 - x0) * (W - L - R); };
+    var Y = function (v) { return H - B - (v - y0) / (y1 - y0) * (H - T - B); };
+    for (var i = 0; i <= 4; i++) {
+      var yv = y0 + (y1 - y0) * i / 4;
+      s.appendChild(svg("line", { x1: L, x2: W - R, y1: Y(yv), y2: Y(yv), "class": "axis" }));
+      s.appendChild(svg("text", { x: L - 4, y: Y(yv) + 3, "text-anchor": "end", "class": "lbl" }, opts.fmt ? opts.fmt(yv) : yv.toFixed(2)));
+    }
+    s.appendChild(svg("text", { x: W / 2, y: H - 4, "text-anchor": "middle", "class": "lbl" }, opts.xlabel || ""));
+    series.forEach(function (ln) {
+      if (!ln.pts.length) return;
+      var d = ln.pts.map(function (p, i) { return (i ? "L" : "M") + X(p[0]).toFixed(1) + " " + Y(p[1]).toFixed(1); }).join(" ");
+      s.appendChild(svg("path", { d: d, fill: "none", stroke: ln.color, "stroke-width": 2, "stroke-dasharray": ln.dash || "" }));
+      ln.pts.forEach(function (p) { s.appendChild(svg("circle", { cx: X(p[0]), cy: Y(p[1]), r: 2.5, fill: ln.color })); });
+    });
+    host.appendChild(s);
+  }
+
+  function stackedBars(host, rows) {
+    clear(host);
+    var W = 560, H = 200, L = 30, R = 10, T = 10, B = 24;
+    var s = svg("svg", { viewBox: "0 0 " + W + " " + H, role: "img" });
+    if (!rows.length) { s.appendChild(svg("text", { x: W / 2, y: H / 2, "text-anchor": "middle", "class": "lbl" }, "no data yet")); host.appendChild(s); return; }
+    var maxv = Math.max.apply(null, rows.map(function (r) { return r.sel; })) || 1;
+    var bw = (W - L - R) / rows.length;
+    rows.forEach(function (r, i) {
+      var x = L + i * bw + bw * 0.15, w = bw * 0.7, hh = H - T - B;
+      var hOk = r.clean / maxv * hh, hDrop = r.dropped / maxv * hh, hFl = r.flagged / maxv * hh;
+      var y = H - B;
+      [[hOk, "var(--ok)"], [hFl, "var(--bad)"], [hDrop, "var(--idle)"]].forEach(function (seg) {
+        y -= seg[0]; s.appendChild(svg("rect", { x: x, y: y, width: w, height: Math.max(seg[0], 0), fill: seg[1] }));
+      });
+      s.appendChild(svg("text", { x: x + w / 2, y: H - 8, "text-anchor": "middle", "class": "lbl" }, r.round));
+    });
+    s.appendChild(svg("text", { x: 4, y: 14, "class": "lbl" }, maxv));
+    host.appendChild(s);
+    var lg = el("div", { "class": "legend" });
+    [["var(--ok)", "aggregated"], ["var(--bad)", "dropped by screening"], ["var(--idle)", "offline / straggler"]].forEach(function (c) {
+      var sp = el("span"); var i = el("i"); i.style.background = c[0]; sp.appendChild(i); sp.appendChild(document.createTextNode(c[1])); lg.appendChild(sp);
+    });
+    host.appendChild(lg);
+  }
+
+  // ---- render ------------------------------------------------------------------------
+  function render(d) {
+    $("err").textContent = "";
+    var ph = $("phase"); ph.textContent = d.phase; ph.className = "pill " + d.phase;
+    $("roundtxt").textContent = "round " + Math.min(d.round, d.total_rounds) + " / " + d.total_rounds + "  |  " + d.registered + " nodes";
+    var chips = $("chips"); clear(chips);
+    var c = d.config || {};
+    [c.mode, c.update_mode, "ckks:" + c.ckks_profile, c.sparsity < 1 ? "sparse " + c.sparsity : null,
+     c.quant_bits ? "q" + c.quant_bits : null, c.dp_clip > 0 ? "DP clip " + c.dp_clip + " \u03c3 " + c.dp_noise_multiplier : null,
+     c.bft ? "BFT bucket " + c.bucket_size : null].forEach(function (t) { if (t) chips.appendChild(el("span", { "class": "chip" }, t)); });
+
+    var evals = d.history.filter(function (h) { return h.eval_acc !== null && h.eval_acc !== undefined; });
+    var last = evals.length ? evals[evals.length - 1] : null;
+    $("k-acc").textContent = last ? pct(last.eval_acc) : "-";
+    $("k-acc-s").textContent = last ? "model v" + last.eval_of_version : "waiting for first evaluation";
+    var tot = d.nodes.reduce(function (a, n) { a.s += n.selected; a.u += n.submitted; return a; }, { s: 0, u: 0 });
+    $("k-part").textContent = tot.s ? pct(tot.u / tot.s) : "-";
+    $("k-part-s").textContent = tot.u + " of " + tot.s + " selected uploads";
+    $("k-eps").textContent = d.epsilon === null ? "off" : d.epsilon.toFixed(2);
+    $("k-eps-s").textContent = d.epsilon === null ? "DP not enabled" : "\u03b4 = " + d.delta + (d.epsilon_budget ? " | budget " + d.epsilon_budget : "");
+    $("k-ban").textContent = d.banned.length; $("k-ban").className = "v" + (d.banned.length ? " bad" : "");
+    $("k-ban-s").textContent = d.config && d.config.bft ? "banned by screening" : "BFT screening off";
+    $("k-in").textContent = mb(d.bytes_in_total); $("k-out").textContent = mb(d.bytes_out_total);
+
+    lineChart($("ch-acc"), [{ color: "var(--acc)", pts: evals.map(function (h) { return [h.eval_of_version, h.eval_acc]; }) }],
+              { ymin: 0, ymax: 1, fmt: function (v) { return (100 * v).toFixed(0) + "%"; }, xlabel: "global model version" });
+    var rounds = d.history.filter(function (h) { return h.selected !== undefined; });
+    stackedBars($("ch-part"), rounds.map(function (h) {
+      var fl = h.flagged_buckets ? Math.max(0, h.received - (h.contributors === undefined ? h.received : h.contributors)) : 0;
+      return { round: h.round, sel: h.selected, clean: h.received - fl, flagged: fl, dropped: h.dropped };
+    }));
+    var eps = d.history.filter(function (h) { return h.epsilon !== undefined && h.round <= d.total_rounds; });
+    var epsSeries = [{ color: "var(--acc2)", pts: eps.map(function (h) { return [h.round, h.epsilon]; }) }];
+    if (d.epsilon_budget && eps.length) epsSeries.push({ color: "var(--bad)", dash: "5 4", pts: [[eps[0].round, d.epsilon_budget], [eps[eps.length - 1].round + 0.01, d.epsilon_budget]] });
+    lineChart($("ch-eps"), epsSeries, { ymin: 0, fmt: function (v) { return v.toFixed(1); }, xlabel: d.epsilon === null ? "DP disabled" : "round" });
+
+    var cl = $("classes"); clear(cl);
+    Object.keys(d.classes).sort().forEach(function (k) {
+      var v = d.classes[k], r = v.participation_rate;
+      var row = el("div", { style: "margin-bottom:10px" });
+      row.appendChild(el("div", null, k + "  (" + v.nodes + " nodes)  " + pct(r)));
+      var bar = el("div", { "class": "bar" }); var b = el("b"); b.style.width = (r === null ? 0 : Math.round(100 * r)) + "%"; bar.appendChild(b); row.appendChild(bar);
+      cl.appendChild(row);
+    });
+
+    var map = $("map"); clear(map);
+    d.nodes.forEach(function (n) {
+      var cls = "tile" + (n.banned ? " ban" : n.submitted_now ? " sub" : n.in_round ? " sel" : "") + (n.suspicion >= 2 && !n.banned ? " sus" : "");
+      var t = el("div", { "class": cls, title: n.id + " | " + n.class + " | uploads " + n.submitted + "/" + n.selected + " | suspicion " + n.suspicion.toFixed(2) + (n.banned ? " | BANNED r" + n.banned_round : "") }, n.class.charAt(0).toUpperCase());
+      map.appendChild(t);
+    });
+
+    var sus = $("sus"); clear(sus);
+    var head = el("tr"); ["node", "class", "suspicion", "obs", "status"].forEach(function (h) { head.appendChild(el("th", null, h)); }); sus.appendChild(head);
+    d.nodes.slice().sort(function (a, b) { return b.suspicion - a.suspicion; }).slice(0, 8).forEach(function (n) {
+      var tr = el("tr"); [n.id, n.class, n.suspicion.toFixed(2), n.obs].forEach(function (v) { tr.appendChild(el("td", null, v)); });
+      tr.appendChild(el("td", { "class": n.banned ? "bad" : "mute" }, n.banned ? "banned (round " + n.banned_round + ")" : "ok")); sus.appendChild(tr);
+    });
+    if (!d.nodes.length) sus.appendChild(el("tr", null)).appendChild(el("td", { "class": "mute" }, "no nodes yet"));
+
+    var sc = $("screen"); clear(sc);
+    var ls = d.screening.length ? d.screening[d.screening.length - 1] : null;
+    if (!ls) sc.appendChild(el("div", { "class": "mute" }, d.config && d.config.bft ? "no screening yet" : "BFT screening disabled"));
+    else {
+      sc.appendChild(el("div", { "class": "mute", style: "width:100%" }, "round " + ls.round));
+      ls.buckets.forEach(function (b, i) {
+        var bx = el("div", { "class": "bucket" + (b.flagged ? " fl" : "") });
+        bx.appendChild(el("div", null, "bucket " + (i + 1) + (b.flagged ? "  - DROPPED" : "")));
+        bx.appendChild(el("div", { "class": "mute" }, b.members.join(", ")));
+        bx.appendChild(el("div", { "class": "mute" }, "loss " + (b.rel_loss >= 0 ? "+" : "") + (100 * b.rel_loss).toFixed(0) + "%  score " + b.score.toFixed(1)));
+        sc.appendChild(bx);
+      });
+    }
+  }
+
+  function poll() {
+    fetch("/admin/overview", { headers: { "X-Admin-Token": token } }).then(function (r) {
+      if (r.status === 401) { sessionStorage.removeItem("swarm_admin"); showGate("Wrong token"); return null; }
+      return r.json();
+    }).then(function (d) { if (d) render(d); }).catch(function (e) { $("err").textContent = "connection problem: " + e; });
+  }
+  function start() {
+    $("gate").hidden = true; $("app").hidden = false;
+    poll(); timer = setInterval(poll, 2000);
+  }
+  function showGate(msg) {
+    if (timer) clearInterval(timer);
+    $("app").hidden = true; $("gate").hidden = false;
+    if (msg) $("tok").setAttribute("placeholder", msg);
+  }
+  var m = /token=([^&]+)/.exec(location.hash);
+  token = m ? decodeURIComponent(m[1]) : sessionStorage.getItem("swarm_admin");
+  $("go").addEventListener("click", function () { token = $("tok").value.trim(); if (token) { sessionStorage.setItem("swarm_admin", token); start(); } });
+  if (token) { sessionStorage.setItem("swarm_admin", token); start(); } else showGate();
+})();
+</script>
+</body>
+</html>

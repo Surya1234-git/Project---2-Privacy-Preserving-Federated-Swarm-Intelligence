@@ -1,7 +1,28 @@
-FedSwarm is a privacy-preserving federated learning framework that trains deep neural networks across hundreds of simulated edge devices, such as mobile phones and IoT sensors, without ever sending raw data to a central server. Each device keeps its data locally, trains a model on it, and shares only model updates with an aggregator. The project simulates real-world conditions by running isolated client nodes in Docker containers and distributing a highly non-IID (non-identically distributed) dataset across them, so every node sees a different, skewed slice of the data. A central server coordinates training rounds using the Federated Averaging (FedAvg) algorithm and evaluates the global model after every round. In the upcoming phases, the system will add Fully Homomorphic Encryption (FHE) so the server can aggregate encrypted weights without seeing any individual device’s update, followed by differential privacy and Byzantine-fault-tolerant aggregation to defend against data leakage and poisoning attacks.
-Project Status
-Week 1 (done): Docker-based edge network, non-IID data partitioning, baseline FedAvg
-Week 2 (planned): FHE with TenSEAL, aggregation on encrypted weights, CI/CD
-Week 3 (planned): Gradient quantization and sparsification, differential privacy, Byzantine fault tolerance
-Week 4 (planned): Benchmarks, admin dashboard, security documentation
+# Project 2: Privacy-Preserving Federated Swarm Intelligence (SwarmShield)
+
+SwarmShield (originally FedSwarm) is a privacy-preserving federated learning framework that trains neural networks across simulated heterogeneous edge devices (mobile phones, IoT sensors, and gateways) without ever transmitting raw data to a central server. Each device keeps its data locally, trains on a highly non-IID data shard, protects its update with sparsification, stochastic quantization, and calibrated differential privacy noise, and encrypts it with Fully Homomorphic Encryption (CKKS via TenSEAL) before upload. The blind aggregator performs homomorphic aggregation directly on ciphertexts while Byzantine-fault-tolerant bucketed screening detects and bans poisoning attackers, monitored via an authenticated administrative dashboard.
+
+## Project Status
+
+- **Week 1 (Done):** Docker Compose edge-device network, capacity-aware non-IID Dirichlet data partitioning, baseline FedAvg
+- **Week 2 (Done):** TenSEAL CKKS Fully Homomorphic Encryption, blind encrypted ciphertext aggregation, HMAC upload signing, CI/CD & commit policy
+- **Week 3 (Done):** Gradient sparsification & stochastic quantization with error feedback, distributed Differential Privacy with RDP accountant, Byzantine-fault-tolerant bucketed screening & red-team attacks
+- **Week 4 (Done):** Comprehensive benchmark suite (centralized vs. federated, scaling, DP, Byzantine), offline admin dashboard (`/dashboard`), security/operations documentation
+
+## Repository Structure
+
+- `swarmshield-week1-4/` — Complete Weeks 1–4 SwarmShield implementation, tests, benchmark reports, admin dashboard, and documentation
+- `swarmshield-week1-2/` — Weeks 1–2 mid-review snapshot
+- `fedswarm-week1/` — Initial Week 1 prototype
+
+## Quick Start (`swarmshield-week1-4/`)
+
+```bash
+cd swarmshield-week1-4
+python -m swarm.data.prepare --nodes 100 --alpha 0.2 --out data/shards
+python -m swarm.sim.run --shards data/shards --mode both --rounds 15
+python scripts/validate_encrypted_aggregation.py
+python -m pytest -v
+```
+
 Developed as part of the Data Science & Machine Learning internship at Zaalima Development Pvt. Ltd. by a team of four.
