@@ -1,0 +1,177 @@
+{
+  "passed": true,
+  "checks": [
+    {
+      "name": "homomorphism: Dec(sum p_k Enc(w_k)) == sum p_k w_k",
+      "passed": true,
+      "worst_relative_err": 4.4330308401896446e-07,
+      "tolerance": 1e-05,
+      "trials": [
+        {
+          "dim": 10,
+          "magnitude": 0.001,
+          "clients": 2,
+          "chunks": 1,
+          "max_abs_err": 3.0660134527809094e-09
+        },
+        {
+          "dim": 10,
+          "magnitude": 0.001,
+          "clients": 7,
+          "chunks": 1,
+          "max_abs_err": 5.6402767881560956e-09
+        },
+        {
+          "dim": 10,
+          "magnitude": 1.0,
+          "clients": 2,
+          "chunks": 1,
+          "max_abs_err": 2.606043330022345e-07
+        },
+        {
+          "dim": 10,
+          "magnitude": 1.0,
+          "clients": 7,
+          "chunks": 1,
+          "max_abs_err": 8.868201217815397e-08
+        },
+        {
+          "dim": 10,
+          "magnitude": 10.0,
+          "clients": 2,
+          "chunks": 1,
+          "max_abs_err": 2.1903515161625364e-06
+        },
+        {
+          "dim": 10,
+          "magnitude": 10.0,
+          "clients": 7,
+          "chunks": 1,
+          "max_abs_err": 1.9939892403897375e-06
+        },
+        {
+          "dim": 4522,
+          "magnitude": 0.001,
+          "clients": 2,
+          "chunks": 2,
+          "max_abs_err": 1.4755825568585693e-08
+        },
+        {
+          "dim": 4522,
+          "magnitude": 0.001,
+          "clients": 7,
+          "chunks": 2,
+          "max_abs_err": 1.9296854803407988e-08
+        },
+        {
+          "dim": 4522,
+          "magnitude": 1.0,
+          "clients": 2,
+          "chunks": 2,
+          "max_abs_err": 4.4330308401896446e-07
+        },
+        {
+          "dim": 4522,
+          "magnitude": 1.0,
+          "clients": 7,
+          "chunks": 2,
+          "max_abs_err": 2.183340257477795e-07
+        },
+        {
+          "dim": 4522,
+          "magnitude": 10.0,
+          "clients": 2,
+          "chunks": 2,
+          "max_abs_err": 3.6583087421604432e-06
+        },
+        {
+          "dim": 4522,
+          "magnitude": 10.0,
+          "clients": 7,
+          "chunks": 2,
+          "max_abs_err": 2.4233082136504436e-06
+        }
+      ]
+    },
+    {
+      "name": "algebraic laws of encrypted FedAvg",
+      "passed": true,
+      "max_abs_errors": {
+        "order_invariance": 0.0,
+        "idempotence": 5.939117482256506e-07,
+        "linearity": 7.922958589201556e-08,
+        "dropout_renormalisation": 3.561353989489646e-07
+      },
+      "tolerance": 4e-05
+    },
+    {
+      "name": "aggregator blindness & input hardening",
+      "passed": true,
+      "checks": {
+        "public context has no secret key": true,
+        "aggregator context cannot decrypt": true,
+        "aggregator refuses secret context": true,
+        "EncryptedAggregator refuses secret context": true,
+        "public blob smaller than secret blob": true,
+        "rejects garbage bytes": true,
+        "rejects wrong chunk count": true,
+        "rejects truncated ciphertext": true,
+        "ciphertext bytes do not contain the plaintext": true
+      }
+    },
+    {
+      "name": "training equivalence: plain FedAvg vs encrypted FedAvg",
+      "passed": true,
+      "rounds": 6,
+      "max_weight_drift_per_round": [
+        0.0,
+        1.375145914916942e-07,
+        2.727525789669727e-07,
+        4.0590245209415343e-07,
+        5.361051564900521e-07,
+        6.673730548190093e-07,
+        7.966459156794059e-07
+      ],
+      "max_weight_drift": 7.966459156794059e-07,
+      "max_test_acc_gap": 0.0,
+      "final_acc_plain": 0.5066666666666667,
+      "final_acc_fhe": 0.5066666666666667
+    },
+    {
+      "name": "CKKS profiles: security bound, sum-then-scale, quantisation precision budget",
+      "passed": true,
+      "rejects_insecure_parameters": true,
+      "measurements": {
+        "precise: log2(q)=200 <= 218, sum-then-scale err": 8.808780909558278e-09,
+        "lean: log2(q)=160 <= 218, sum-then-scale err": 8.699196764848371e-09,
+        "compact: log2(q)=106 <= 109, sum-then-scale err": 7.172470344390947e-05,
+        "compact: ckks error vs 8-bit quant step": "8.7e-05 vs 6.6e-04"
+      }
+    },
+    {
+      "name": "differential privacy: accountant vs reference, aggregate noise >= sigma*C",
+      "passed": true,
+      "accountant_abs_err_vs_reference": {
+        "q=0.01 sigma=1.1 T=1000": 9.181955064496705e-06,
+        "q=0.3 sigma=1.0 T=30": 3.0002676947304963e-06,
+        "q=0.1 sigma=2.0 T=100": 4.782183248908112e-05
+      },
+      "aggregate_noise_std_target": 0.78,
+      "aggregate_noise_std_measured": {
+        "10": 0.7766670909794933,
+        "25": 1.2291031088982682
+      }
+    },
+    {
+      "name": "cost of encryption (informational)",
+      "passed": true,
+      "n_params": 4522,
+      "ciphertext_chunks": 2,
+      "ciphertext_bytes": 663146,
+      "plaintext_bytes": 36176,
+      "expansion_factor": 18.33110349402919,
+      "encrypt_s": 0.010619200009386986,
+      "decrypt_s": 0.003611000021919608
+    }
+  ]
+}
