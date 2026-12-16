@@ -4,7 +4,7 @@
     {
       "name": "homomorphism: Dec(sum p_k Enc(w_k)) == sum p_k w_k",
       "passed": true,
-      "worst_relative_err": 4.4330308401896446e-07,
+      "worst_relative_err": 4.3780917646785156e-07,
       "tolerance": 1e-05,
       "trials": [
         {
@@ -12,84 +12,84 @@
           "magnitude": 0.001,
           "clients": 2,
           "chunks": 1,
-          "max_abs_err": 3.0660134527809094e-09
+          "max_abs_err": 3.307485406649907e-09
         },
         {
           "dim": 10,
           "magnitude": 0.001,
           "clients": 7,
           "chunks": 1,
-          "max_abs_err": 5.6402767881560956e-09
+          "max_abs_err": 1.050494979155589e-08
         },
         {
           "dim": 10,
           "magnitude": 1.0,
           "clients": 2,
           "chunks": 1,
-          "max_abs_err": 2.606043330022345e-07
+          "max_abs_err": 2.589395042829068e-07
         },
         {
           "dim": 10,
           "magnitude": 1.0,
           "clients": 7,
           "chunks": 1,
-          "max_abs_err": 8.868201217815397e-08
+          "max_abs_err": 8.411057206281214e-08
         },
         {
           "dim": 10,
           "magnitude": 10.0,
           "clients": 2,
           "chunks": 1,
-          "max_abs_err": 2.1903515161625364e-06
+          "max_abs_err": 2.1882680769635954e-06
         },
         {
           "dim": 10,
           "magnitude": 10.0,
           "clients": 7,
           "chunks": 1,
-          "max_abs_err": 1.9939892403897375e-06
+          "max_abs_err": 1.988039125322416e-06
         },
         {
           "dim": 4522,
           "magnitude": 0.001,
           "clients": 2,
           "chunks": 2,
-          "max_abs_err": 1.4755825568585693e-08
+          "max_abs_err": 1.5653204487155528e-08
         },
         {
           "dim": 4522,
           "magnitude": 0.001,
           "clients": 7,
           "chunks": 2,
-          "max_abs_err": 1.9296854803407988e-08
+          "max_abs_err": 3.2467992801754e-08
         },
         {
           "dim": 4522,
           "magnitude": 1.0,
           "clients": 2,
           "chunks": 2,
-          "max_abs_err": 4.4330308401896446e-07
+          "max_abs_err": 4.3780917646785156e-07
         },
         {
           "dim": 4522,
           "magnitude": 1.0,
           "clients": 7,
           "chunks": 2,
-          "max_abs_err": 2.183340257477795e-07
+          "max_abs_err": 2.1920015758070122e-07
         },
         {
           "dim": 4522,
           "magnitude": 10.0,
           "clients": 2,
           "chunks": 2,
-          "max_abs_err": 3.6583087421604432e-06
+          "max_abs_err": 3.6599399670933508e-06
         },
         {
           "dim": 4522,
           "magnitude": 10.0,
           "clients": 7,
           "chunks": 2,
-          "max_abs_err": 2.4233082136504436e-06
+          "max_abs_err": 2.42443260489722e-06
         }
       ]
     },
@@ -98,9 +98,9 @@
       "passed": true,
       "max_abs_errors": {
         "order_invariance": 0.0,
-        "idempotence": 5.939117482256506e-07,
-        "linearity": 7.922958589201556e-08,
-        "dropout_renormalisation": 3.561353989489646e-07
+        "idempotence": 5.935082478814024e-07,
+        "linearity": 7.364948023669271e-08,
+        "dropout_renormalisation": 3.5433200329393344e-07
       },
       "tolerance": 4e-05
     },
@@ -125,14 +125,14 @@
       "rounds": 6,
       "max_weight_drift_per_round": [
         0.0,
-        1.375145914916942e-07,
-        2.727525789669727e-07,
-        4.0590245209415343e-07,
-        5.361051564900521e-07,
-        6.673730548190093e-07,
-        7.966459156794059e-07
+        1.3115583508138684e-07,
+        2.6578194178839e-07,
+        3.984880161400639e-07,
+        5.215317557816235e-07,
+        6.472046096828166e-07,
+        7.70538800543008e-07
       ],
-      "max_weight_drift": 7.966459156794059e-07,
+      "max_weight_drift": 7.70538800543008e-07,
       "max_test_acc_gap": 0.0,
       "final_acc_plain": 0.5066666666666667,
       "final_acc_fhe": 0.5066666666666667
@@ -142,10 +142,10 @@
       "passed": true,
       "rejects_insecure_parameters": true,
       "measurements": {
-        "precise: log2(q)=200 <= 218, sum-then-scale err": 8.808780909558278e-09,
-        "lean: log2(q)=160 <= 218, sum-then-scale err": 8.699196764848371e-09,
-        "compact: log2(q)=106 <= 109, sum-then-scale err": 7.172470344390947e-05,
-        "compact: ckks error vs 8-bit quant step": "8.7e-05 vs 6.6e-04"
+        "precise: log2(q)=200 <= 218, sum-then-scale err": 1.1019623040453563e-08,
+        "lean: log2(q)=160 <= 218, sum-then-scale err": 8.798278959554207e-09,
+        "compact: log2(q)=106 <= 109, sum-then-scale err": 5.8359401640097064e-05,
+        "compact: ckks error vs 8-bit quant step": "1.1e-04 vs 6.6e-04"
       }
     },
     {
@@ -167,11 +167,11 @@
       "passed": true,
       "n_params": 4522,
       "ciphertext_chunks": 2,
-      "ciphertext_bytes": 663146,
+      "ciphertext_bytes": 662812,
       "plaintext_bytes": 36176,
-      "expansion_factor": 18.33110349402919,
-      "encrypt_s": 0.010619200009386986,
-      "decrypt_s": 0.003611000021919608
+      "expansion_factor": 18.3218708536046,
+      "encrypt_s": 0.011719899997842731,
+      "decrypt_s": 0.0033117000020865817
     }
   ]
 }
