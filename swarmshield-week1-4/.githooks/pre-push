@@ -1,5 +1,9 @@
 #!/bin/sh
-# Fast safety net before anything leaves your machine: lint + crypto/unit tests.
+# Fast safety net before anything leaves your machine: lint + unit tests.
 set -e
-python3 -m ruff check . 
-python3 -m pytest -q -m "not integration" -x
+PY=python3
+command -v "$PY" >/dev/null 2>&1 || PY=python
+ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+cd "$ROOT/swarmshield-week1-4"
+"$PY" -m ruff check .
+"$PY" -m pytest -q -m "not integration" -x
