@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Node / JS test deps
+node_modules/
+
+# Environment / keys / generated run data
+.env
+*.ctx
+runs/
+keys/
+data/shards/
+reports/*.tmp
