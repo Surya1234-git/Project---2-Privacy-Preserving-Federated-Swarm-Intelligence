@@ -44,3 +44,20 @@ jobs:
         run: pytest -m "not integration"
       - name: Integration tests over HTTP
         run: pytest -m integration
+
+  crypto-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: swarmshield-week1-4/requirements.txt
+      - run: pip install -r requirements.txt
+      - name: Mathematical validation of encrypted aggregation
+        run: python scripts/validate_encrypted_aggregation.py --quick
+      - uses: actions/upload-artifact@v4
+        with:
+          name: encrypted-aggregation-validation
+          path: swarmshield-week1-4/reports/encrypted_aggregation_validation.*
