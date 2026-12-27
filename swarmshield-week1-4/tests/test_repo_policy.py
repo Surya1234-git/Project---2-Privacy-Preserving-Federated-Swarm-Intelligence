@@ -39,7 +39,9 @@ def test_crypto_files_force_crypto_scope():
     assert cm.check_message("feat(node): tweak things around", ["swarm/privacy/dp.py"])
     assert not cm.check_message("feat(privacy): tweak things around", ["swarm/privacy/dp.py"])
     assert cm.check_message("feat(node): tweak things around", ["swarmshield-week1-4/swarm/crypto/ckks.py"])
-    assert not cm.check_message("feat(crypto): tweak things around", ["swarmshield-week1-4/swarm/crypto/ckks.py"])
+    assert not cm.check_message(
+        "feat(crypto): tweak things around", ["swarmshield-week1-4/swarm/crypto/ckks.py"]
+    )
     assert cm.check_message("feat(node): tweak things around", [r"swarmshield-week1-4\swarm\privacy\dp.py"])
     assert not cm.check_message("feat(dashboard): add node map to admin ui", ["swarm/server/static/x"])
 
