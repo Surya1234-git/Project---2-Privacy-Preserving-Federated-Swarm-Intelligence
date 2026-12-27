@@ -45,6 +45,7 @@
 | with attackers (watch the dashboard) | `make demo-attack` |
 | benchmark report | `make bench` -> `reports/benchmark/` |
 | validation evidence | `make validate` -> `reports/` |
+| Windows PowerShell tasks | `powershell -File scripts/tasks.ps1 lint` / `test` / `validate` / `sim` / `bench` |
 
 Dashboard: the aggregator logs `dashboard: http://localhost:8080/dashboard#token=...`
 (or set `SWARM_ADMIN_TOKEN` in `.env`). The token lives in the URL *fragment*, which the browser never
