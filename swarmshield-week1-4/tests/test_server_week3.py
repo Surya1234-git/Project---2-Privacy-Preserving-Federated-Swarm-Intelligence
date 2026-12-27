@@ -153,3 +153,31 @@ def test_dp_release_gate_and_budget_on_the_server(tmp_path):
         # eps after 1 round (q=1, sigma=1) far exceeds 0.01 -> training stops before round 1
         s = _wait(c, h0, lambda s: s["phase"] in ("eval", "finished"))
         assert s["round"] == cfg.rounds + 1 and s["model_version"] == 0
+
+
+def test_admin_overview_empty_mixed_classes_and_screening_window(tmp_path):
+    cfg = ExperimentConfig(mode="plain", rounds=3, participation=1.0, quorum=1.0, input_dim=4,
+                           num_classes=3, hidden=(5,), expected_nodes=4, bft=True, bucket_size=2,
+                           validators=2, round_timeout_s=30, screen_timeout_s=30)
+    app = create_app(cfg, public_ctx_path=None, out_dir=str(tmp_path), enroll_secret=SECRET,
+                     admin_token=ADMIN)
+    with TestClient(app) as c:
+        coord = app.state.coordinator
+        assert c.get("/admin/overview", headers={"X-Admin-Token": ""}).status_code == 401
+        empty = c.get("/admin/overview", headers={"X-Admin-Token": ADMIN}).json()
+        assert empty["registered"] == 0 and empty["nodes"] == [] and empty["classes"] == {}
+        assert empty["epsilon"] is None and empty["screening"] == []
+
+        c.post("/register", json={"node_id": "n-iot", "device_class": "iot", "n_train": 10,
+                                  "n_val": 5, "enroll_secret": SECRET})
+        c.post("/register", json={"node_id": "n-phone", "device_class": "phone", "n_train": 10,
+                                  "n_val": 5, "enroll_secret": SECRET})
+        coord.banned.update({"n-phone", "n-iot"})
+        coord.screening_log = [{"round": i, "buckets": []} for i in range(1, 8)]
+
+        ov = c.get("/admin/overview", headers={"X-Admin-Token": ADMIN}).json()
+        assert ov["registered"] == 2
+        assert ov["banned"] == ["n-iot", "n-phone"]
+        assert ov["classes"]["iot"]["participation_rate"] is None
+        assert ov["classes"]["phone"]["nodes"] == 1
+        assert [s["round"] for s in ov["screening"]] == [3, 4, 5, 6, 7]
