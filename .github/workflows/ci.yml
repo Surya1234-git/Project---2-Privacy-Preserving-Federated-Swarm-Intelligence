@@ -61,3 +61,46 @@ jobs:
         with:
           name: encrypted-aggregation-validation
           path: swarmshield-week1-4/reports/encrypted_aggregation_validation.*
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: swarmshield-week1-4/requirements.txt
+      - run: pip install -r requirements.txt
+      - name: Generate 12-node swarm and validate compose config
+        run: |
+          python -m swarm.data.prepare --nodes 12 --alpha 0.3 --samples 6000 --min-size 40 --out data/shards
+          python scripts/gen_compose.py --shards data/shards --mode fhe --out docker-compose.yml
+          docker compose config -q
+      - name: Build container image
+        run: docker build -t swarmshield:ci .
+      - name: Smoke-run container swarm
+        run: |
+          python scripts/gen_compose.py --shards data/shards --mode fhe --rounds 3 --participation 0.5 --out docker-compose.yml
+          mkdir -p runs && chmod 777 runs
+          timeout 600 docker compose up --abort-on-container-exit --exit-code-from aggregator
+          test -f runs/latest/summary.json && cat runs/latest/summary.json
+
+  bench-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: swarmshield-week1-4/requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - name: Run quick benchmark and verify report
+        run: |
+          python scripts/benchmark.py --quick --out /tmp/bench
+          test -s /tmp/bench/benchmark_report.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-quick
+          path: /tmp/bench
