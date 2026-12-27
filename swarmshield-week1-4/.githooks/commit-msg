@@ -1,3 +1,6 @@
 #!/bin/sh
-# Enforces docs/GIT_WORKFLOW.md commit policy. Enable with: git config core.hooksPath .githooks
-exec python3 scripts/check_commit_msg.py "$1"
+# Enforces docs/GIT_WORKFLOW.md commit policy. Enable with: git config core.hooksPath swarmshield-week1-4/.githooks
+PY=python3
+command -v "$PY" >/dev/null 2>&1 || PY=python
+ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+exec "$PY" "$ROOT/swarmshield-week1-4/scripts/check_commit_msg.py" "$1"

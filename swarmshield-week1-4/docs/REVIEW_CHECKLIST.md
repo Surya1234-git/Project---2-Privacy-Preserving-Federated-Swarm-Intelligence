@@ -20,7 +20,7 @@
 | **Byzantine fault tolerance identifying poisoned nodes** | `make demo-attack`; dashboard "Malicious actors" counter, swarm map (red tiles) and screening panel; or `--bft --malicious 0.15` in the simulator | poisoned buckets dropped every round, attackers banned; accuracy recovered (0.599 -> 0.760 for 15% label-flip) |
 | Network overhead & convergence time vs centralised training | `make bench`; section 1 table (rounds, upload MB and modelled time *to target*) | federation costs rounds and bytes; encryption ~18x upload; centralised is faster but needs pooled raw data |
 | Administrative dashboard | open `/dashboard` while a run is live; `pytest tests/test_dashboard.py` (needs node + jsdom) | accuracy, participation by class/node, epsilon, malicious actors, bucket screening |
-| **Final benchmark report and privacy guarantees documented** | `reports/benchmark/benchmark_report.md`, `docs/PRIVACY_GUARANTEES.md`, `docs/SECURITY_MODEL.md`, `docs/BYZANTINE_DESIGN.md`, `docs/OPERATIONS.md` | assumptions and non-guarantees stated |
+| **Final benchmark report and privacy guarantees documented** | `reports/FHE_Federated_Learning_Security_and_Benchmark_Report.md`, `reports/benchmark/benchmark_report.md`, `docs/PRIVACY_GUARANTEES.md`, `docs/SECURITY_MODEL.md`, `docs/BYZANTINE_DESIGN.md`, `docs/OPERATIONS.md` | assumptions and non-guarantees stated |
 
 ### Talking points / questions to be ready for
 * Why shared-mask random-k and not top-k? (CKKS adds slot-wise; indices would leak.)

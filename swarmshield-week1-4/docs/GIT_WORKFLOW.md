@@ -1,11 +1,16 @@
 # Git workflow (strict mode)
 
 ## Setup (once)
+```bash
+# Linux / macOS
+sh swarmshield-week1-4/scripts/install_hooks.sh
+
+# Windows PowerShell
+powershell -ExecutionPolicy Bypass -File swarmshield-week1-4/scripts/install_hooks.ps1
 ```
-git init && git add . && git commit -m "chore(repo): import swarmshield scaffold"
-sh scripts/install_hooks.sh          # enables commit-msg + pre-push hooks
-pre-commit install --hook-type pre-commit --hook-type commit-msg   # optional, richer hooks
-```
+
+CI runs from the repository-root workflow `.github/workflows/ci.yml` with `working-directory: swarmshield-week1-4`.
+For solo development on a feature branch (e.g. `chaitanya`), avoid GitHub branch protection rules that require a second reviewer's approval before merge.
 
 ## Branches
 * `main`   - protected, always green, only receives PRs from `develop` (or hotfixes)

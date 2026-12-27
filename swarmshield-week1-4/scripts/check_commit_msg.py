@@ -27,6 +27,13 @@ PATTERN = re.compile(rf"^(?P<type>{TYPES})\((?P<scope>[a-z-]+)\): (?P<subject>.+
 CRYPTO_PATHS = ("swarm/crypto/", "tests/test_crypto.py", "swarm/privacy/", "tests/test_privacy.py")
 
 
+def _normalize_repo_path(path: str) -> str:
+    norm = path.replace("\\", "/")
+    if norm.startswith("swarmshield-week1-4/"):
+        return norm[len("swarmshield-week1-4/"):]
+    return norm
+
+
 def check_message(msg: str, files: list[str] | None = None) -> list[str]:
     lines = [ln for ln in msg.splitlines() if not ln.startswith("#")]
     while lines and not lines[0].strip():
@@ -51,7 +58,7 @@ def check_message(msg: str, files: list[str] | None = None) -> list[str]:
         errors.append("subject must not end with a period")
     if len(lines) > 1 and lines[1].strip():
         errors.append("leave a blank line between header and body")
-    if files and any(f.startswith(CRYPTO_PATHS) for f in files) and m["scope"] not in (
+    if files and any(_normalize_repo_path(f).startswith(CRYPTO_PATHS) for f in files) and m["scope"] not in (
             "crypto", "privacy"):
         errors.append("this commit touches cryptographic/privacy code, so its scope must be "
                       "`crypto` or `privacy`")

@@ -1,16 +1,14 @@
 ## What & why
-<!-- one paragraph -->
+<!-- Summarize the change -->
 
 ## Type
 - [ ] feat  - [ ] fix  - [ ] docs  - [ ] test  - [ ] refactor  - [ ] ci
 
 ## Checklist
-- [ ] Commits follow `type(scope): subject` (hook enforced)
-- [ ] `make lint test` passes locally
+- [ ] `ruff check .` and `pytest -m "not integration"` pass locally inside `swarmshield-week1-4/`
 - [ ] No secrets / key material / raw datasets committed
 - [ ] Docs updated if behaviour changed
 
 ## Cryptography changes (touches `swarm/crypto/**`, `swarm/security.py`)
 - [ ] `python scripts/validate_encrypted_aggregation.py` passes (attach `reports/*.md`)
 - [ ] Aggregator still never receives the secret key (blindness check green)
-- [ ] Reviewed by a second person -> maintainer adds label `crypto-reviewed`

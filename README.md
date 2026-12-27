@@ -12,6 +12,7 @@ SwarmShield (originally FedSwarm) is a privacy-preserving federated learning fra
 ## Repository Structure
 
 - `swarmshield-week1-4/` — Complete Weeks 1–4 SwarmShield implementation, tests, benchmark reports, admin dashboard, and documentation
+- `.github/workflows/ci.yml` — Repository-root CI pipeline (ruff lint, pytest unit/integration, crypto validation, Docker smoke test, benchmark smoke test)
 - `swarmshield-week1-2/` — Weeks 1–2 mid-review snapshot
 - `fedswarm-week1/` — Initial Week 1 prototype
 
@@ -22,7 +23,13 @@ cd swarmshield-week1-4
 python -m swarm.data.prepare --nodes 100 --alpha 0.2 --out data/shards
 python -m swarm.sim.run --shards data/shards --mode both --rounds 15
 python scripts/validate_encrypted_aggregation.py
-python -m pytest -v
+python -m pytest -m "not integration" -v
 ```
 
-Developed as part of the Data Science & Machine Learning internship at Zaalima Development Pvt. Ltd. by a team of four.
+On Windows PowerShell, you can also run `powershell -File swarmshield-week1-4/scripts/tasks.ps1 test` (or `lint`, `validate`, `sim`, `bench`).
+
+## Final Deliverable Report
+
+See `swarmshield-week1-4/reports/FHE_Federated_Learning_Security_and_Benchmark_Report.md` for the consolidated cryptographic validation, differential privacy, Byzantine screening, and benchmark findings.
+
+Developed as part of the Data Science & Machine Learning internship at Zaalima Development Pvt. Ltd. (built and maintained solo on the `chaitanya` branch).

@@ -1,0 +1,7 @@
+# Security-critical cryptography and privacy paths
+/swarmshield-week1-4/swarm/crypto/            @chaitanyac2207
+/swarmshield-week1-4/tests/test_crypto.py     @chaitanyac2207
+/swarmshield-week1-4/swarm/privacy/           @chaitanyac2207
+/swarmshield-week1-4/tests/test_privacy.py    @chaitanyac2207
+/swarmshield-week1-4/swarm/security.py        @chaitanyac2207
+/.github/                                     @chaitanyac2207

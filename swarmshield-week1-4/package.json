@@ -1,0 +1,9 @@
+{
+  "name": "swarmshield-dashboard-tests",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Node jsdom smoke test harness for the SwarmShield admin dashboard",
+  "devDependencies": {
+    "jsdom": "^25.0.0"
+  }
+}
