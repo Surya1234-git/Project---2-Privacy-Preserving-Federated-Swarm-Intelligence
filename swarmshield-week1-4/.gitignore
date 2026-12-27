@@ -3,6 +3,7 @@ __pycache__/
 .venv/
 .pytest_cache/
 .ruff_cache/
+node_modules/
 # generated artefacts - regenerate with `make data` / `make keys`
 data/shards/
 runs/
